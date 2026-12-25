@@ -1,0 +1,15 @@
+[Unit]
+Description=Apply power-loss resilient Btrfs mount options (commit=5,noatime,compress=zstd:1)
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target
+ConditionPathExists=/usr/bin/btrfs-resilient-remount.sh
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/btrfs-resilient-remount.sh
+RemainAfterExit=yes
+TimeoutStartSec=30
+
+[Install]
+WantedBy=local-fs.target

@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Launcher for Y.O.T.A. (Your Own Technical Assistant) on POLARIZ OS.
+# User data lives in ~/.local/share/yota so /usr/lib/yota stays read-only.
+set -euo pipefail
+
+YOTA_DIR="/usr/lib/yota"
+YOTA_PORT="${YOTA_PORT:-8765}"
+YOTA_URL="http://127.0.0.1:${YOTA_PORT}"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/yota"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/yota"
+PID_FILE="${XDG_RUNTIME_DIR:-/tmp}/yota.pid"
+HEADLESS=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --headless|--daemon) HEADLESS=1 ;;
+  esac
+done
+
+if [[ ! -d "${YOTA_DIR}" ]]; then
+  msg="Y.O.T.A. source files are not bundled in ${YOTA_DIR} yet. Ensure https://github.com/INJAN-STUDIO/YOTA.git is accessible during the BlueBuild image build."
+  echo "$msg" >&2
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send "Y.O.T.A." "$msg" || true
+  fi
+  exit 1
+fi
+
+mkdir -p "${DATA_DIR}" "${CONFIG_DIR}"
+
+if [[ -x "${YOTA_DIR}/.venv/bin/python3" ]]; then
+  PYTHON_BIN="${YOTA_DIR}/.venv/bin/python3"
+else
+  PYTHON_BIN="$(command -v python3)"
+fi
+
+is_running() {
+  if [[ -f "${PID_FILE}" ]]; then
+    local pid
+    pid="$(cat "${PID_FILE}" 2>/dev/null || true)"
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+find_entrypoint() {
+  for candidate in app.py main.py server.py run.py yota.py; do
+    if [[ -f "${YOTA_DIR}/${candidate}" ]]; then
+      printf '%s
+' "${YOTA_DIR}/${candidate}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+if ! is_running; then
+  ENTRY="$(find_entrypoint || true)"
+  if [[ -z "$ENTRY" ]]; then
+    msg="No Python entrypoint found in ${YOTA_DIR} (expected app.py, main.py, server.py, run.py, or yota.py)."
+    echo "$msg" >&2
+    if command -v notify-send >/dev/null 2>&1; then
+      notify-send "Y.O.T.A." "$msg" || true
+    fi
+    exit 1
+  fi
+
+  export YOTA_DATA_DIR="${DATA_DIR}"
+  export YOTA_CONFIG_DIR="${CONFIG_DIR}"
+  export YOTA_PORT="${YOTA_PORT}"
+  export PORT="${YOTA_PORT}"
+
+  cd "${YOTA_DIR}"
+  if [[ "$HEADLESS" -eq 1 ]]; then
+    exec "${PYTHON_BIN}" "${ENTRY}"
+  fi
+
+  nohup "${PYTHON_BIN}" "${ENTRY}" >"${DATA_DIR}/yota.log" 2>&1 &
+  echo "$!" > "${PID_FILE}"
+
+  # Wait briefly for the local backend to start listening
+  for _ in $(seq 1 20); do
+    if python3 -c "import socket; s=socket.create_connection(('127.0.0.1', int('${YOTA_PORT}')), 0.2); s.close()" 2>/dev/null; then
+      break
+    fi
+    sleep 0.25
+  done
+fi
+
+if [[ "$HEADLESS" -eq 1 ]]; then
+  exit 0
+fi
+
+# Open UI in app mode if a Chromium-based browser is available, else default browser
+for browser in chromium chromium-browser google-chrome brave-browser; do
+  if command -v "$browser" >/dev/null 2>&1; then
+    exec "$browser" --app="${YOTA_URL}"
+  fi
+done
+
+if command -v xdg-open >/dev/null 2>&1; then
+  exec xdg-open "${YOTA_URL}"
+fi
+
+echo "Y.O.T.A. is running at ${YOTA_URL}"

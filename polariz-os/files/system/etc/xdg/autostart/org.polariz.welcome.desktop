@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=POLARIZ OS Welcome
+Comment=First-login welcome tour for POLARIZ OS
+Exec=/usr/bin/polariz-welcome --autostart
+Icon=polariz-menu
+OnlyShowIn=KDE;
+X-KDE-Autostart-Phase=2
+NoDisplay=true

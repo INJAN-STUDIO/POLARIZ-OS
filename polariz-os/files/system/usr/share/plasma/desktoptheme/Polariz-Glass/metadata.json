@@ -1,0 +1,16 @@
+{
+ "KPackageStructure": "Plasma/Theme",
+ "KPlugin": {
+  "Authors": [
+   {
+    "Name": "Polariz OS"
+   }
+  ],
+  "Id": "Polariz-Glass",
+  "Name": "Polariz Glass",
+  "Description": "Liquid glass panels with an arctic snow feel",
+  "License": "All rights reserved",
+  "Version": "1.0",
+  "EnabledByDefault": true
+ }
+}

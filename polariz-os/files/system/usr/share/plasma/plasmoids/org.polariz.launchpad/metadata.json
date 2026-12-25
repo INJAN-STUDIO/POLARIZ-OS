@@ -1,0 +1,16 @@
+{
+  "KPackageStructure": "Plasma/Applet",
+  "KPlugin": {
+    "Authors": [{"Name": "Polariz OS"}],
+    "Category": "Application Launchers",
+    "Description": "Full-screen app launcher for Polariz: huge icons, vertical scrolling, search and favourites",
+    "Icon": "polariz-menu",
+    "Id": "org.polariz.launchpad",
+    "License": "All rights reserved",
+    "Name": "Polariz Launchpad",
+    "Version": "1.0",
+    "EnabledByDefault": true
+  },
+  "X-Plasma-API-Minimum-Version": "6.0",
+  "X-Plasma-Provides": ["org.kde.plasma.launchermenu"]
+}

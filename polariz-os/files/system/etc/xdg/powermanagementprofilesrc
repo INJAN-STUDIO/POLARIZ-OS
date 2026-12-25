@@ -1,0 +1,26 @@
+# KDE PowerDevil resilient defaults for POLARIZ OS
+[AC][Display]
+DimDisplayIdleTimeoutSec=300
+TurnOffDisplayIdleTimeoutSec=600
+
+[AC][SuspendAndShutdown]
+AutoSuspendAction=0
+PowerButtonAction=8
+
+[Battery][Display]
+DimDisplayIdleTimeoutSec=120
+TurnOffDisplayIdleTimeoutSec=240
+DimDisplayWhenIdle=true
+
+[Battery][SuspendAndShutdown]
+AutoSuspendAction=0
+PowerButtonAction=8
+
+[LowBattery][Display]
+DimDisplayIdleTimeoutSec=60
+TurnOffDisplayIdleTimeoutSec=120
+
+[LowBattery][SuspendAndShutdown]
+AutoSuspendAction=0
+CriticalBatteryAction=8
+# Note: UPower PercentageAction=10% triggers clean PowerOff

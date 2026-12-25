@@ -1,0 +1,16 @@
+[General]
+AccentColor=110,235,255
+ColorScheme=Polariz
+shadeSortColumn=true
+font=Noto Sans,10,-1,5,50,0,0,0,0,0
+fixed=JetBrains Mono,10,-1,5,50,0,0,0,0,0
+TerminalApplication=konsole
+
+[Icons]
+Theme=Polariz
+
+[KDE]
+widgetStyle=Breeze
+AnimationDurationFactor=0.75
+SingleClick=false
+LookAndFeelPackage=org.polariz.desktop

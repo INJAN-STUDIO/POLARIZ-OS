@@ -1,0 +1,15 @@
+{
+  "KPackageStructure": "Plasma/Applet",
+  "KPlugin": {
+    "Authors": [{"Name": "Polariz OS"}],
+    "Category": "Windows and Tasks",
+    "Description": "Polariz Shoreline dock: apps stand on a glowing shore line with reflections and an icy sea",
+    "Icon": "polariz-menu",
+    "Id": "org.polariz.shoredock",
+    "License": "All rights reserved",
+    "Name": "Polariz Shore Dock",
+    "Version": "1.0",
+    "EnabledByDefault": true
+  },
+  "X-Plasma-API-Minimum-Version": "6.0"
+}
