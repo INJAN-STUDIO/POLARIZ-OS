@@ -1,0 +1,162 @@
+name: Build POLARIZ OS Bootable ISO
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: 'GHCR image tag to wrap into an offline installer ISO'
+        required: true
+        default: 'latest'
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  build-iso:
+    name: Generate Offline ISO
+    runs-on: ubuntu-latest
+    steps:
+      - name: Maximize build space
+        uses: hastd/free-disk-space@68572aeaadb7f76bd408246328e95926323402b5
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | sudo docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Install BlueBuild CLI
+        run: |
+          docker run --pull always --rm ghcr.io/blue-build/cli:latest-installer | sudo bash
+          bluebuild --version
+
+      - name: Generate bootable ISO
+        env:
+          IMAGE_REF: ghcr.io/injan-studio/polariz-os:${{ inputs.image_tag }}
+        run: |
+          mkdir -p ./iso-output
+          sudo env "PATH=$PATH" bluebuild generate-iso \
+            --iso-name "polariz-os.iso" \
+            --output-dir ./iso-output \
+            image "${IMAGE_REF}"
+
+      - name: Brand Anaconda installer sidebar
+        if: ${{ hashFiles('files/installer/polariz-mark-white.*') != '' }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xorriso cpio python3-pil
+          python3 - <<'PY'
+          import math
+          import os
+          from PIL import Image, ImageDraw
+
+          os.makedirs('anaconda-updates/usr/share/anaconda/pixmaps', exist_ok=True)
+          os.makedirs('anaconda-updates/usr/share/anaconda/pixmaps/atomic', exist_ok=True)
+          os.makedirs('anaconda-updates/usr/share/anaconda/atomic', exist_ok=True)
+
+          # Build Fedora-inspired faceted arctic low-poly sidebar background (2x supersampled -> 240x800)
+          def frac_hash(c, r, salt):
+              s = math.sin(c * 12.9898 + r * 78.233 + salt * 37.719) * 43758.5453
+              return s - math.floor(s)
+
+          def clamp_byte(n):
+              return max(0, min(255, round(n)))
+
+          w, h = 240, 800
+          scale = 2
+          cols, rows = 4, 14
+          bg = Image.new('RGB', (w * scale, h * scale), (8, 28, 62))
+          draw = ImageDraw.Draw(bg)
+
+          pts = []
+          for r_idx in range(rows + 1):
+              row_pts = []
+              for c_idx in range(cols + 1):
+                  bx = (c_idx / cols) * w
+                  by = (r_idx / rows) * h
+                  jx = 0.0 if c_idx in (0, cols) else (frac_hash(c_idx, r_idx, 1) - 0.5) * 38.0
+                  jy = 0.0 if r_idx in (0, rows) else (frac_hash(c_idx, r_idx, 2) - 0.5) * 34.0
+                  row_pts.append((bx + jx, by + jy))
+              pts.append(row_pts)
+
+          def draw_tri(p1, p2, p3, salt):
+              cx = (p1[0] + p2[0] + p3[0]) / 3.0
+              cy = (p1[1] + p2[1] + p3[1]) / 3.0
+              tx, ty = cx / w, cy / h
+              r = 8 + (14 - 8) * ty
+              g = 28 + (108 - 28) * (ty ** 0.92)
+              b = 62 + (154 - 62) * (ty ** 0.88)
+              band_dist = abs(ty - (0.34 + 0.36 * (1.0 - tx)))
+              aurora = max(0.0, 1.0 - band_dist / 0.28) * 18.0
+              lower_glow = max(0.0, 1.0 - math.hypot(tx - 0.82, ty - 0.82) / 0.55) * 20.0
+              n = (frac_hash(round(cx), round(cy), salt) - 0.5) * 38.0
+              slope = math.sin((p2[0] - p1[0]) * 0.04 + (p3[1] - p1[1]) * 0.03) * 8.0
+              fill = (
+                  clamp_byte(r + (n + slope) * 0.45 + aurora * 0.35 + lower_glow * 0.4),
+                  clamp_byte(g + (n + slope) * 0.9 + aurora * 0.95 + lower_glow * 0.95),
+                  clamp_byte(b + (n + slope) * 1.15 + aurora * 1.1 + lower_glow * 1.1),
+              )
+              poly = [(p[0] * scale, p[1] * scale) for p in (p1, p2, p3)]
+              edge = (clamp_byte(fill[0] + 3), clamp_byte(fill[1] + 5), clamp_byte(fill[2] + 7))
+              draw.polygon(poly, fill=fill, outline=edge)
+
+          for r_idx in range(rows):
+              for c_idx in range(cols):
+                  tl, tr = pts[r_idx][c_idx], pts[r_idx][c_idx + 1]
+                  bl, br = pts[r_idx + 1][c_idx], pts[r_idx + 1][c_idx + 1]
+                  if frac_hash(c_idx, r_idx, 3) > 0.5:
+                      draw_tri(tl, tr, br, 11)
+                      draw_tri(tl, br, bl, 17)
+                  else:
+                      draw_tri(tl, tr, bl, 23)
+                      draw_tri(tr, br, bl, 29)
+
+          bg = bg.resize((w, h), Image.Resampling.LANCZOS)
+          draw_final = ImageDraw.Draw(bg)
+          # Crisp arctic-cyan border along the right seam
+          draw_final.line([(w - 2, 0), (w - 2, h)], fill=(38, 166, 208), width=2)
+
+          # Convert white-on-black Polariz mark into crisp transparent-white sidebar logo (180x108)
+          logo_path = 'files/installer/polariz-mark-white.png' if os.path.exists('files/installer/polariz-mark-white.png') else 'files/installer/polariz-mark-white.jpg'
+          src = Image.open(logo_path).convert('RGB')
+          alpha = src.convert('L')
+          rgba = Image.new('RGBA', src.size, (255, 255, 255, 0))
+          rgba.putalpha(alpha)
+          bbox = rgba.getbbox()
+          if bbox:
+              rgba = rgba.crop(bbox)
+          rgba.thumbnail((164, 96), Image.Resampling.LANCZOS)
+          logo = Image.new('RGBA', (180, 108), (0, 0, 0, 0))
+          logo.paste(rgba, ((180 - rgba.width) // 2, (108 - rgba.height) // 2), rgba)
+
+          targets = [
+              'anaconda-updates/usr/share/anaconda',
+              'anaconda-updates/usr/share/anaconda/pixmaps',
+              'anaconda-updates/usr/share/anaconda/atomic',
+              'anaconda-updates/usr/share/anaconda/pixmaps/atomic',
+          ]
+          for d in targets:
+              bg.save(os.path.join(d, 'sidebar-bg.png'), 'PNG')
+              logo.save(os.path.join(d, 'sidebar-logo.png'), 'PNG')
+          PY
+          (cd anaconda-updates && find . | cpio -o -H newc --quiet | gzip -9 > ../updates.img)
+          sudo mv "./iso-output/polariz-os.iso" "./iso-output/polariz-os-orig.iso"
+          sudo xorriso -indev "./iso-output/polariz-os-orig.iso" \
+            -outdev "./iso-output/polariz-os.iso" \
+            -map ./updates.img /images/updates.img \
+            -boot_image any replay
+          sudo rm -f "./iso-output/polariz-os-orig.iso" ./updates.img
+          rm -rf ./anaconda-updates
+
+      - name: Compute ISO checksum
+        run: |
+          (cd ./iso-output && sha256sum "polariz-os.iso" > "polariz-os.iso.sha256")
+          ls -lh ./iso-output
+
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: polariz-os-iso
+          path: ./iso-output/*
+          compression-level: 0
+          retention-days: 7
