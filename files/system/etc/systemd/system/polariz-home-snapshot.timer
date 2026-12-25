@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly Btrfs /home snapshot timer for POLARIZ OS
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1h
+Persistent=true
+Unit=polariz-home-snapshot.service
+
+[Install]
+WantedBy=timers.target

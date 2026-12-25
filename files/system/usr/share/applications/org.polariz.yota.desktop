@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Y.O.T.A.
+GenericName=Your Own Technical Assistant
+Comment=Launch the Y.O.T.A. local companion interface
+Exec=/usr/bin/yota
+Icon=org.polariz.yota
+Terminal=false
+Categories=Utility;System;
+Keywords=yota;assistant;companion;polariz;
+StartupNotify=true

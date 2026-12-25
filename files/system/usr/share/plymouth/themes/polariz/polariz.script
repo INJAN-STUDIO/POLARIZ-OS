@@ -1,0 +1,86 @@
+Window.SetBackgroundTopColor(0, 0, 0);
+Window.SetBackgroundBottomColor(0, 0, 0);
+
+cx = Window.GetX() + Window.GetWidth() / 2;
+// logo.png is the emblem plus the word "Polariz" underneath (944 x 844)
+logo_img = Image("logo.png");
+ratio = logo_img.GetHeight() / logo_img.GetWidth();
+w = Math.Min(Window.GetWidth() * 0.62, Window.GetHeight() * 0.66 / ratio);
+h = w * ratio;
+logo = Sprite(logo_img.Scale(Math.Int(w), Math.Int(h)));
+logo_y = Window.GetY() + (Window.GetHeight() - h) / 2 - Window.GetHeight() * 0.04;
+logo.SetPosition(cx - w / 2, logo_y, 1);
+top = logo_y + h - 470;   // text lines sit just below the wordmark
+
+// ---- Boot animation: INJAN (0-3 s), then Polariz ----
+injan_img = Image("injan.png");
+iratio = injan_img.GetHeight() / injan_img.GetWidth();
+iw = Math.Min(Window.GetWidth() * 0.62, Window.GetHeight() * 0.66 / iratio);
+ih = iw * iratio;
+injan = Sprite(injan_img.Scale(Math.Int(iw), Math.Int(ih)));
+injan.SetPosition(cx - iw / 2, Window.GetY() + (Window.GetHeight() - ih) / 2 - Window.GetHeight() * 0.03, 2);
+injan.SetOpacity(0);
+logo.SetOpacity(0);
+
+frame = 0;
+asking = 0;   // 1 while a password or question is on screen
+
+fun ease(x) {
+  x = Math.Max(0, Math.Min(1, x));
+  return x * x * (3 - 2 * x);
+}
+
+fun animate() {
+  if (!global.asking) {
+    global.frame++;
+    t = global.frame / 50;   // Plymouth refreshes about 50 times a second
+
+    a = 0;
+    if (t < 3) a = Math.Min(ease(t / 1.2), ease((3 - t) / 1.2));
+    b = ease((t - 3) / 1.8);
+    if (t > 6.5) b = 0.675 + 0.325 * Math.Cos((t - 6.5) * 3.14159 / 1.5);
+
+    injan.SetOpacity(a);
+    logo.SetOpacity(b);
+  }
+}
+Plymouth.SetRefreshFunction(animate);
+
+fun hold_polariz() {
+  global.asking = 1;
+  injan.SetOpacity(0);
+  logo.SetOpacity(1);
+}
+
+prompt = Sprite();
+dots = Sprite();
+fun show(sprite, text, y) {
+  img = Image.Text(text, 0.5, 0.85, 1);
+  sprite.SetImage(img);
+  sprite.SetPosition(cx - img.GetWidth() / 2, y, 10);
+  sprite.SetOpacity(1);
+}
+fun password(text, bullets) {
+  hold_polariz();
+  stars = "";
+  for (i = 0; i < bullets; i++) stars += "*";
+  show(prompt, text, top + 500);
+  show(dots, stars, top + 530);
+}
+fun question(text, entry) {
+  hold_polariz();
+  show(prompt, text, top + 500);
+  show(dots, entry, top + 530);
+}
+fun normal() {
+  global.asking = 0;
+  prompt.SetOpacity(0);
+  dots.SetOpacity(0);
+}
+Plymouth.SetDisplayPasswordFunction(password);
+Plymouth.SetDisplayQuestionFunction(question);
+Plymouth.SetDisplayNormalFunction(normal);
+
+note = Sprite();
+fun message(text) { show(note, text, top + 570); }
+Plymouth.SetMessageFunction(message);

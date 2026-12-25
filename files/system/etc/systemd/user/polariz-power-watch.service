@@ -1,0 +1,12 @@
+[Unit]
+Description=POLARIZ OS AC-drop outage alert & instant sync watcher
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/polariz-power-watch
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

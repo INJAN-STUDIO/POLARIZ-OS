@@ -1,0 +1,15 @@
+{
+ "KPackageStructure": "KWin/Decoration",
+ "KPlugin": {
+  "Authors": [
+   {
+    "Name": "Polariz OS"
+   }
+  ],
+  "Id": "Polariz-Glass",
+  "Name": "Polariz Glass",
+  "Description": "Traffic-light window buttons on a glacier-teal titlebar",
+  "License": "All rights reserved",
+  "Version": "1.0"
+ }
+}

@@ -1,0 +1,52 @@
+{
+  "policies": {
+    "DisableTelemetry": true,
+    "DisableFirefoxStudies": true,
+    "DisablePocket": true,
+    "DontCheckDefaultBrowser": true,
+    "OfferToSaveLogins": false,
+    "Homepage": {
+      "StartPage": "previous-session"
+    },
+    "Preferences": {
+      "browser.startup.page": {
+        "Value": 3,
+        "Status": "default"
+      },
+      "browser.sessionstore.interval": {
+        "Value": 10000,
+        "Status": "default"
+      },
+      "browser.sessionstore.resume_from_crash": {
+        "Value": true,
+        "Status": "locked"
+      },
+      "network.prefetch-next": {
+        "Value": false,
+        "Status": "default"
+      },
+      "network.dns.disablePrefetch": {
+        "Value": true,
+        "Status": "default"
+      },
+      "network.http.speculative-parallel-limit": {
+        "Value": 0,
+        "Status": "default"
+      },
+      "browser.cache.disk.smart_size.enabled": {
+        "Value": true,
+        "Status": "default"
+      },
+      "media.autoplay.default": {
+        "Value": 5,
+        "Status": "default"
+      }
+    },
+    "ExtensionSettings": {
+      "uBlock0@raymondhill.net": {
+        "installation_mode": "force_installed",
+        "install_url": "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi"
+      }
+    }
+  }
+}

@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# User-session watcher that detects AC -> Battery power outages, flushes dirty
+# buffers with sync, and displays a clear KDE Plasma desktop alert.
+set -uo pipefail
+
+WARN_PCT="15"
+CRITICAL_PCT="10"
+
+notify_user() {
+  local urgency="$1"
+  local title="$2"
+  local body="$3"
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send -u "$urgency" -a "POLARIZ OS" -i battery "$title" "$body" || true
+  fi
+}
+
+get_ac_online() {
+  local found=0
+  for supply in /sys/class/power_supply/*; do
+    [[ -f "$supply/type" && -f "$supply/online" ]] || continue
+    local stype
+    stype="$(cat "$supply/type" 2>/dev/null || true)"
+    if [[ "$stype" == "Mains" ]]; then
+      found=1
+      if [[ "$(cat "$supply/online" 2>/dev/null || echo 0)" == "1" ]]; then
+        echo "1"
+        return
+      fi
+    fi
+  done
+  if [[ "$found" -eq 0 ]]; then
+    echo "none"
+  else
+    echo "0"
+  fi
+}
+
+get_battery_pct() {
+  for supply in /sys/class/power_supply/*; do
+    [[ -f "$supply/type" && -f "$supply/capacity" ]] || continue
+    if [[ "$(cat "$supply/type" 2>/dev/null || true)" == "Battery" ]]; then
+      cat "$supply/capacity" 2>/dev/null || true
+      return
+    fi
+  done
+}
+
+LAST_AC="$(get_ac_online)"
+WARNED_LOW=0
+
+# Desktops without a mains/battery sensor exit quietly without wasting CPU
+if [[ "$LAST_AC" == "none" ]]; then
+  echo "INFO: No AC power sensor found; exiting polariz-power-watch."
+  exit 0
+fi
+
+while true; do
+  sleep 3
+  AC="$(get_ac_online)"
+  BATT="$(get_battery_pct)"
+
+  if [[ "$LAST_AC" == "1" && "$AC" == "0" ]]; then
+    sync
+    WARNED_LOW=0
+    if [[ -n "$BATT" ]]; then
+      notify_user critical "Power outage detected" "Switched to battery (${BATT}% left). Buffers flushed to disk — please save open work."
+    else
+      notify_user critical "Power outage detected" "AC power lost. Buffers flushed to disk — please save open work."
+    fi
+  elif [[ "$LAST_AC" == "0" && "$AC" == "1" ]]; then
+    WARNED_LOW=0
+    notify_user normal "Grid power restored" "Back on AC power (${BATT:-full}% battery). Switched to resilient-ac profile."
+  fi
+
+  if [[ "$AC" == "0" && -n "$BATT" && "$WARNED_LOW" -eq 0 ]]; then
+    if [[ "$BATT" =~ ^[0-9]+$ ]] && (( BATT <= WARN_PCT )); then
+      WARNED_LOW=1
+      sync
+      notify_user critical "Battery running low (${BATT}%)" "Clean shutdown triggers at ${CRITICAL_PCT}% to protect your files."
+    fi
+  fi
+
+  LAST_AC="$AC"
+done

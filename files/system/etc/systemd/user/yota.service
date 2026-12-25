@@ -1,0 +1,13 @@
+[Unit]
+Description=Y.O.T.A. Companion Background Service
+After=network.target graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/yota --headless
+Restart=on-failure
+RestartSec=5
+Environment=YOTA_PORT=8765
+
+[Install]
+WantedBy=default.target

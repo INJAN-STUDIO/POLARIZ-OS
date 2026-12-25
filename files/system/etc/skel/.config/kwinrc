@@ -1,0 +1,25 @@
+[Compositing]
+AnimationSpeed=3
+LatencyPolicy=Low
+OpenGLIsUnsafe=false
+WindowsBlockCompositing=true
+
+[Effect-blur]
+Enabled=true
+BlurStrength=5
+NoiseStrength=0
+
+[Plugins]
+blurEnabled=true
+contrastEnabled=true
+translucencyEnabled=true
+
+[org.kde.kdecoration2]
+library=org.kde.kwin.aurorae
+theme=__aurorae__svg__Polariz-Glass
+ButtonsOnLeft=XIA
+ButtonsOnRight=
+
+[ModifierOnlyShortcuts]
+# Opens Polariz Launchpad (or falls back to Plasma app menu)
+Meta=org.kde.plasmashell,/PlasmaShell,org.kde.PlasmaShell,activateLauncherMenu

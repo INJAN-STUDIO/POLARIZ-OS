@@ -1,0 +1,9 @@
+[Unit]
+Description=Create rolling read-only Btrfs snapshot of user home
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/polariz-home-snapshot hourly
+Nice=15
+IOSchedulingClass=idle

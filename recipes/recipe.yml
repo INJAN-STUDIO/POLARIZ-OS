@@ -1,0 +1,89 @@
+# BlueBuild v1 recipe for POLARIZ OS
+# Base: Fedora Kinoite (GTS tag reduces large bandwidth-heavy rebases)
+# Schema reference: https://blue-build.org/reference/recipe/
+
+name: polariz-os
+description: "Power-resilient, low-data Fedora Kinoite desktop built for intermittent grids."
+base-image: ghcr.io/blue-build/base-images/fedora-kinoite
+image-version: gts
+
+modules:
+  # 1. Copy system configs, TuneD profiles, systemd units, and app policies into /
+  - type: files
+    files:
+      - source: system
+        destination: /
+
+  # 2. Layer resilience, power, thermal, and storage diagnostics packages (dnf5 module for Fedora 44+)
+  #    and remove KDE Welcome Center (plasma-welcome) so it is never pre-installed.
+  - type: dnf
+    install:
+      packages:
+        - tuned
+        - tuned-ppd
+        - thermald
+        - smartmontools
+        - powertop
+        - nut-client
+        - earlyoom
+        - btrfs-progs
+        - zram-generator-defaults
+        - python3
+        - glib2
+        - qt6-qttools
+        - pipewire
+        - plymouth-plugin-script
+        - plymouth-plugin-label
+        - python3-pyqt6-base
+        - git
+        - python3-pip
+    remove:
+      packages:
+        - plasma-welcome
+
+  # 3. Pre-configure LibreOffice & chosen offline/low-data Flatpak apps
+  # Note: Firefox stays as the system RPM so /etc/firefox/policies/policies.json
+  # applies immediately and saves ~90 MB of duplicate runtime download.
+  - type: default-flatpaks
+    configurations:
+      - notify: false
+        scope: system
+        install:
+          - org.libreoffice.LibreOffice
+          - org.kiwix.desktop
+          - com.calibre_ebook.calibre
+          - net.ankiweb.Anki
+          - org.localsend.localsend_app
+          - org.mozilla.Thunderbird
+          - org.keepassxc.KeePassXC
+          - org.videolan.VLC
+          - org.gimp.GIMP
+          - com.vscodium.codium
+          - com.transmissionbt.Transmission
+
+  # 4. Enable resilience & power-efficiency systemd units at build time
+  - type: systemd
+    system:
+      enabled:
+        - tuned.service
+        - tuned-ppd.service
+        - thermald.service
+        - smartd.service
+        - btrfs-resilient-remount.service
+        - earlyoom.service
+        - polariz-home-snapshot.timer
+    user:
+      enabled:
+        - polariz-power-watch.service
+
+  # 5. Apply safe remix branding, validate configs & set default Plymouth theme
+  - type: script
+    scripts:
+      - configure-os.sh
+      - install-yota.sh
+
+  # 6. Rebuild initramfs so the Polariz Plymouth animation appears during early boot
+  - type: initramfs
+
+  # 7. Enable container image signing policy (required for cosign verification)
+  - type: signing

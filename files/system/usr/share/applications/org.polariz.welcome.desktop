@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=POLARIZ OS Welcome
+GenericName=Welcome Center
+Comment=Customize look, power resilience, and launch essential apps
+Exec=/usr/bin/polariz-welcome
+Icon=polariz-menu
+Terminal=false
+Categories=System;Documentation;Utility;
+Keywords=welcome;tour;polariz;setup;getting started;

@@ -1,0 +1,579 @@
+#!/usr/bin/env python3
+"""POLARIZ OS custom first-login welcome experience (replaces Fedora plasma-welcome)."""
+
+import configparser
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from PyQt6.QtCore import Qt, QRectF, QSize, QUrl
+from PyQt6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QPushButton,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+OS_NAME = "POLARIZ OS"
+WELCOME_TITLE = "Welcome to Polariz  OS"
+WELCOME_SUBTITLE = "Power-resilient, low-data Fedora Kinoite desktop built for intermittent grids."
+ACCENT_HEX = "#6eebff"
+ACCENT_RGB = "110,235,255"
+REPO_URL = "https://github.com/INJAN-STUDIO/POLARIZ-OS"
+DEFAULT_WALLPAPER = "Polariz-Bears"
+BTRFS_COMMIT_SEC = 5
+CRITICAL_BATTERY_PCT = 10
+LOGO_PATH = Path("/usr/share/plymouth/themes/polariz/logo.png")
+CONFIG_PATH = Path.home() / ".config" / "polariz-welcomerc"
+
+
+def should_show_on_start() -> bool:
+    if not CONFIG_PATH.exists():
+        return True
+    parser = configparser.ConfigParser()
+    try:
+        parser.read(CONFIG_PATH)
+        return parser.getboolean("General", "ShowOnStart", fallback=True)
+    except Exception:
+        return True
+
+
+def save_show_on_start(enabled: bool) -> None:
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    parser = configparser.ConfigParser()
+    parser["General"] = {"ShowOnStart": "true" if enabled else "false"}
+    try:
+        with CONFIG_PATH.open("w", encoding="utf-8") as fh:
+            parser.write(fh)
+    except Exception:
+        pass
+
+
+def get_active_tuned_profile() -> str:
+    try:
+        out = subprocess.check_output(
+            ["tuned-adm", "active"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        ).strip()
+        if ":" in out:
+            return out.split(":", 1)[1].strip()
+        return out or "resilient-ac"
+    except Exception:
+        return "resilient-ac"
+
+
+def launch_cmd(args: list[str]) -> None:
+    try:
+        subprocess.Popen(
+            args,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
+        pass
+
+
+def apply_wallpaper(name: str) -> None:
+    target = Path("/usr/share/wallpapers") / name
+    if target.exists():
+        launch_cmd(["plasma-apply-wallpaperimage", str(target)])
+
+
+def make_rounded_logo_pixmap(path: Path, size: int = 104, radius: int = 26) -> QPixmap:
+    src = QPixmap(str(path))
+    canvas = QPixmap(size, size)
+    canvas.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(canvas)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+    outer = QRectF(0.5, 0.5, size - 1, size - 1)
+    clip = QPainterPath()
+    clip.addRoundedRect(outer, radius, radius)
+    painter.setClipPath(clip)
+    painter.fillRect(outer, QColor("#000000"))
+
+    pad = int(size * 0.08)
+    inner = size - pad * 2
+    if not src.isNull():
+        scaled = src.scaled(
+            inner,
+            inner,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        x = (size - scaled.width()) // 2
+        y = (size - scaled.height()) // 2
+        painter.drawPixmap(x, y, scaled)
+
+    painter.setClipping(False)
+    r, g, b = (int(v.strip()) for v in ACCENT_RGB.split(","))
+    painter.setPen(QPen(QColor(r, g, b, 105), 1.5))
+    painter.drawRoundedRect(outer, radius, radius)
+    painter.end()
+    return canvas
+
+
+class WelcomeWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle(f"{OS_NAME} Welcome")
+        self.setFixedSize(880, 560)
+        if LOGO_PATH.exists():
+            fallback_icon = QIcon(make_rounded_logo_pixmap(LOGO_PATH, size=128, radius=32))
+            self.setWindowIcon(QIcon.fromTheme("polariz-menu", fallback_icon))
+        else:
+            self.setWindowIcon(QIcon.fromTheme("polariz-menu"))
+        self.show_checkbox = QCheckBox("Show on startup")
+        self.show_checkbox.setChecked(should_show_on_start())
+        self.selected_wallpaper = DEFAULT_WALLPAPER
+        self.status_label = QLabel("")
+        self.status_label.setObjectName("statusHint")
+
+        root = QWidget()
+        root.setObjectName("root")
+        self.setCentralWidget(root)
+
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(28, 24, 28, 22)
+        outer.setSpacing(16)
+
+        # Header with step indicator
+        header = QHBoxLayout()
+        header.setSpacing(10)
+        brand = QLabel(OS_NAME.upper())
+        brand.setObjectName("brandTag")
+        header.addWidget(brand)
+        header.addStretch()
+
+        self.step_dots: list[QPushButton] = []
+        step_names = ["Welcome", "Appearance", "Resilience", "Get Started"]
+        for idx, label in enumerate(step_names):
+            dot = QPushButton(label)
+            dot.setObjectName("stepTab")
+            dot.setCheckable(True)
+            dot.setCursor(Qt.CursorShape.PointingHandCursor)
+            dot.clicked.connect(lambda _, i=idx: self.go_to(i))
+            self.step_dots.append(dot)
+            header.addWidget(dot)
+        outer.addLayout(header)
+
+        # Main glass card stack
+        self.card = QFrame()
+        self.card.setObjectName("glassCard")
+        card_layout = QVBoxLayout(self.card)
+        card_layout.setContentsMargins(36, 32, 36, 28)
+        card_layout.setSpacing(18)
+
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self._build_welcome_page())
+        self.stack.addWidget(self._build_appearance_page())
+        self.stack.addWidget(self._build_resilience_page())
+        self.stack.addWidget(self._build_finish_page())
+        card_layout.addWidget(self.stack)
+        outer.addWidget(self.card, 1)
+
+        # Footer navigation
+        footer = QHBoxLayout()
+        footer.setSpacing(12)
+        footer.addWidget(self.show_checkbox)
+        footer.addWidget(self.status_label)
+        footer.addStretch()
+
+        self.back_btn = QPushButton("Back")
+        self.back_btn.setObjectName("ghostBtn")
+        self.back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.back_btn.clicked.connect(self._prev_step)
+
+        self.next_btn = QPushButton("Get Started")
+        self.next_btn.setObjectName("primaryBtn")
+        self.next_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.next_btn.clicked.connect(self._next_step)
+
+        footer.addWidget(self.back_btn)
+        footer.addWidget(self.next_btn)
+        outer.addLayout(footer)
+
+        self._apply_styles()
+        self.go_to(0)
+
+    def _build_welcome_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.setSpacing(16)
+
+        if LOGO_PATH.exists():
+            logo = QLabel()
+            logo.setPixmap(make_rounded_logo_pixmap(LOGO_PATH, size=104, radius=26))
+            logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            layout.addWidget(logo)
+        else:
+            badge = QLabel(OS_NAME[:1].upper())
+            badge.setObjectName("logoFallback")
+            badge.setFixedSize(76, 76)
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            layout.addWidget(badge, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        title = QLabel(WELCOME_TITLE)
+        title.setObjectName("heroTitle")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title.setWordWrap(True)
+        layout.addWidget(title)
+
+        sub = QLabel(WELCOME_SUBTITLE)
+        sub.setObjectName("heroSubtitle")
+        sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sub.setWordWrap(True)
+        sub.setMaximumWidth(580)
+        layout.addWidget(sub, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        meta = QLabel("Powered by Fedora Kinoite GTS · Polariz Glass Desktop")
+        meta.setObjectName("metaLine")
+        meta.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(meta)
+
+        return page
+
+    def _build_appearance_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setSpacing(18)
+
+        heading = QLabel("Choose your backdrop")
+        heading.setObjectName("pageTitle")
+        layout.addWidget(heading)
+
+        desc = QLabel(
+            "Your Polariz Glass top bar, translucent Shore Dock, and blur clarity are already configured. "
+            "Switch wallpapers anytime with one click."
+        )
+        desc.setObjectName("pageDesc")
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
+
+        grid = QGridLayout()
+        grid.setSpacing(14)
+
+        self.wall_buttons: dict[str, QPushButton] = {}
+        options = [
+            ("Polariz-Shore", "Polariz Shore", "Arctic shoreline dusk with luminous reflection for the Shore Dock."),
+            ("Polariz-Bears", "Polariz Bears", "Minimal polar bears beneath northern aurora light."),
+        ]
+        for col, (wall_id, label, note) in enumerate(options):
+            btn = QPushButton(f"{label}\n\n{note}")
+            btn.setObjectName("choiceCard")
+            btn.setCheckable(True)
+            btn.setMinimumHeight(130)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _, wid=wall_id, lbl=label: self._pick_wallpaper(wid, lbl))
+            self.wall_buttons[wall_id] = btn
+            grid.addWidget(btn, 0, col)
+        layout.addLayout(grid)
+
+        quick = QHBoxLayout()
+        quick.setSpacing(10)
+        disp_btn = QPushButton("Display & Scaling")
+        disp_btn.setObjectName("ghostBtn")
+        disp_btn.clicked.connect(lambda: launch_cmd(["systemsettings", "kcm_kscreen"]))
+        look_btn = QPushButton("Appearance Settings")
+        look_btn.setObjectName("ghostBtn")
+        look_btn.clicked.connect(lambda: launch_cmd(["systemsettings", "kcm_lookandfeel"]))
+        quick.addWidget(disp_btn)
+        quick.addWidget(look_btn)
+        quick.addStretch()
+        layout.addLayout(quick)
+        layout.addStretch()
+
+        self._sync_wallpaper_buttons()
+        return page
+
+    def _build_resilience_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setSpacing(18)
+
+        heading = QLabel("Built for power outages & low data")
+        heading.setObjectName("pageTitle")
+        layout.addWidget(heading)
+
+        desc = QLabel(
+            f"{OS_NAME} keeps your files safe during sudden power loss and avoids surprise background downloads."
+        )
+        desc.setObjectName("pageDesc")
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
+
+        grid = QGridLayout()
+        grid.setSpacing(14)
+
+        active_profile = get_active_tuned_profile()
+        items = [
+            ("Active power profile", active_profile, "Switches automatically between AC write safety and battery longevity."),
+            ("Btrfs commit interval", f"{BTRFS_COMMIT_SEC} seconds", "Flushes pending disk metadata frequently without heavy wear."),
+            ("Battery safety shutdown", f"{CRITICAL_BATTERY_PCT}% remaining", "Triggers a clean PowerOff before deep discharge corrupts open files."),
+            ("Low-data updates", "Manual / scheduled", "Background PackageKit & Discover auto-downloads stay paused."),
+        ]
+        for idx, (label, value, note) in enumerate(items):
+            tile = QFrame()
+            tile.setObjectName("infoTile")
+            tl = QVBoxLayout(tile)
+            tl.setContentsMargins(16, 14, 16, 14)
+            tl.setSpacing(4)
+            k = QLabel(label.upper())
+            k.setObjectName("tileKey")
+            v = QLabel(value)
+            v.setObjectName("tileValue")
+            n = QLabel(note)
+            n.setObjectName("tileNote")
+            n.setWordWrap(True)
+            tl.addWidget(k)
+            tl.addWidget(v)
+            tl.addWidget(n)
+            grid.addWidget(tile, idx // 2, idx % 2)
+        layout.addLayout(grid)
+
+        power_btn = QPushButton("Open Power Management")
+        power_btn.setObjectName("ghostBtn")
+        power_btn.clicked.connect(lambda: launch_cmd(["systemsettings", "kcm_powerdevilprofilesconfig"]))
+        layout.addWidget(power_btn, alignment=Qt.AlignmentFlag.AlignLeft)
+        layout.addStretch()
+        return page
+
+    def _build_finish_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setSpacing(18)
+
+        heading = QLabel("You are ready to go")
+        heading.setObjectName("pageTitle")
+        layout.addWidget(heading)
+
+        desc = QLabel(
+            f"Launch your essential apps below or reopen {OS_NAME} Welcome anytime from Polariz Launchpad."
+        )
+        desc.setObjectName("pageDesc")
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
+
+        grid = QGridLayout()
+        grid.setSpacing(12)
+        actions = [
+            ("Install Apps (Discover)", "Browse Flatpak & system apps", "system-software-install", lambda: launch_cmd(["plasma-discover"])),
+            ("Open Firefox", "Session restore & low-data policies enabled", "firefox", lambda: launch_cmd(["firefox"])),
+            ("Open Files (Dolphin)", "Fast local file manager", "system-file-manager", lambda: launch_cmd(["dolphin"])),
+            ("Project & Source", REPO_URL.replace("https://", ""), "applications-internet", lambda: QDesktopServices.openUrl(QUrl(REPO_URL))),
+        ]
+        for idx, (label, note, icon_name, handler) in enumerate(actions):
+            btn = QPushButton(f"  {label}\n  {note}")
+            btn.setObjectName("choiceCard")
+            icon = QIcon.fromTheme(icon_name)
+            if not icon.isNull():
+                btn.setIcon(icon)
+                btn.setIconSize(QSize(32, 32))
+            btn.setMinimumHeight(88)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(handler)
+            grid.addWidget(btn, idx // 2, idx % 2)
+        layout.addLayout(grid)
+        layout.addStretch()
+        return page
+
+    def _pick_wallpaper(self, wall_id: str, label: str) -> None:
+        self.selected_wallpaper = wall_id
+        self._sync_wallpaper_buttons()
+        apply_wallpaper(wall_id)
+        self.status_label.setText(f"Applied {label}")
+
+    def _sync_wallpaper_buttons(self) -> None:
+        for wid, btn in self.wall_buttons.items():
+            btn.setChecked(wid == self.selected_wallpaper)
+
+    def go_to(self, idx: int) -> None:
+        self.stack.setCurrentIndex(idx)
+        for i, dot in enumerate(self.step_dots):
+            dot.setChecked(i == idx)
+        self.back_btn.setVisible(idx > 0)
+        if idx == 0:
+            self.next_btn.setText("Get Started")
+        elif idx < self.stack.count() - 1:
+            self.next_btn.setText("Continue")
+        else:
+            self.next_btn.setText("Finish")
+
+    def _prev_step(self) -> None:
+        idx = self.stack.currentIndex()
+        if idx > 0:
+            self.go_to(idx - 1)
+
+    def _next_step(self) -> None:
+        idx = self.stack.currentIndex()
+        if idx < self.stack.count() - 1:
+            self.go_to(idx + 1)
+        else:
+            save_show_on_start(self.show_checkbox.isChecked())
+            self.close()
+
+    def closeEvent(self, event) -> None:
+        save_show_on_start(self.show_checkbox.isChecked())
+        super().closeEvent(event)
+
+    def _apply_styles(self) -> None:
+        self.setStyleSheet(f"""
+            QWidget#root {{
+                background-color: #070b14;
+                color: #f8fafc;
+                font-family: "Inter", "Noto Sans", sans-serif;
+            }}
+            QLabel#brandTag {{
+                color: {ACCENT_HEX};
+                font-size: 11px;
+                font-weight: 700;
+                letter-spacing: 2px;
+            }}
+            QLabel#statusHint {{
+                color: {ACCENT_HEX};
+                font-size: 12px;
+            }}
+            QPushButton#stepTab {{
+                background: transparent;
+                border: none;
+                border-bottom: 2px solid transparent;
+                color: #94a3b8;
+                font-size: 12px;
+                font-weight: 600;
+                padding: 4px 10px;
+            }}
+            QPushButton#stepTab:checked {{
+                color: #f8fafc;
+                border-bottom: 2px solid {ACCENT_HEX};
+            }}
+            QFrame#glassCard {{
+                background-color: rgba(15, 23, 42, 0.88);
+                border: 1px solid rgba(148, 163, 184, 0.20);
+                border-radius: 16px;
+            }}
+            QLabel#logoFallback {{
+                background-color: rgba({ACCENT_RGB}, 0.16);
+                border: 1px solid rgba({ACCENT_RGB}, 0.55);
+                border-radius: 18px;
+                color: {ACCENT_HEX};
+                font-size: 32px;
+                font-weight: 700;
+            }}
+            QLabel#heroTitle {{
+                color: #f8fafc;
+                font-size: 30px;
+                font-weight: 700;
+            }}
+            QLabel#heroSubtitle {{
+                color: #94a3b8;
+                font-size: 15px;
+            }}
+            QLabel#metaLine {{
+                color: #94a3b8;
+                font-size: 12px;
+            }}
+            QLabel#pageTitle {{
+                color: #f8fafc;
+                font-size: 22px;
+                font-weight: 700;
+            }}
+            QLabel#pageDesc {{
+                color: #94a3b8;
+                font-size: 13px;
+            }}
+            QPushButton#choiceCard {{
+                background-color: rgba(128, 128, 128, 0.08);
+                border: 1px solid rgba(148, 163, 184, 0.20);
+                border-radius: 12px;
+                color: #f8fafc;
+                font-size: 13px;
+                font-weight: 600;
+                padding: 16px;
+                text-align: left;
+            }}
+            QPushButton#choiceCard:hover {{
+                border: 1px solid rgba({ACCENT_RGB}, 0.6);
+                background-color: rgba({ACCENT_RGB}, 0.08);
+            }}
+            QPushButton#choiceCard:checked {{
+                border: 2px solid {ACCENT_HEX};
+                background-color: rgba({ACCENT_RGB}, 0.12);
+            }}
+            QFrame#infoTile {{
+                background-color: rgba(128, 128, 128, 0.07);
+                border: 1px solid rgba(148, 163, 184, 0.20);
+                border-radius: 12px;
+            }}
+            QLabel#tileKey {{
+                color: {ACCENT_HEX};
+                font-size: 10px;
+                font-weight: 700;
+                letter-spacing: 1px;
+            }}
+            QLabel#tileValue {{
+                color: #f8fafc;
+                font-size: 16px;
+                font-weight: 700;
+            }}
+            QLabel#tileNote {{
+                color: #94a3b8;
+                font-size: 12px;
+            }}
+            QPushButton#primaryBtn {{
+                background-color: {ACCENT_HEX};
+                border: none;
+                border-radius: 8px;
+                color: #061019;
+                font-size: 13px;
+                font-weight: 700;
+                padding: 9px 20px;
+            }}
+            QPushButton#primaryBtn:hover {{
+                background-color: rgba({ACCENT_RGB}, 0.88);
+            }}
+            QPushButton#ghostBtn {{
+                background-color: rgba(30, 41, 59, 0.85);
+                border: 1px solid rgba(148, 163, 184, 0.20);
+                border-radius: 8px;
+                color: #f8fafc;
+                font-size: 13px;
+                font-weight: 600;
+                padding: 9px 16px;
+            }}
+            QPushButton#ghostBtn:hover {{
+                background-color: rgba(51, 65, 85, 0.95);
+            }}
+            QCheckBox {{
+                color: #94a3b8;
+                font-size: 12px;
+            }}
+        """)
+
+
+def main() -> int:
+    if "--autostart" in sys.argv and not should_show_on_start():
+        return 0
+    app = QApplication(sys.argv)
+    app.setApplicationName(f"{OS_NAME} Welcome")
+    app.setDesktopFileName("org.polariz.welcome")
+    win = WelcomeWindow()
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
