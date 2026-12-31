@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for Polariz-Lite system and app updates (low-data metadata check)
+After=network-online.target NetworkManager.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/polariz-update-check
+Nice=19
+IOSchedulingClass=idle

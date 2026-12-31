@@ -1,0 +1,315 @@
+#!/usr/bin/env bash
+# Locked-down check helper for Polariz-Lite Software Update.
+# Checks tiny image metadata (bootc), Flatpak app updates, and optional GitHub release notes.
+# Never downloads OS layers. Skips metered mobile hotspots automatically unless called with --force.
+set -euo pipefail
+
+STATE_DIR="/var/lib/polariz-update"
+STATUS_FILE="${STATE_DIR}/status.json"
+FORCE="0"
+if [[ "${1:-}" == "--force" ]]; then
+  FORCE="1"
+fi
+
+mkdir -p "${STATE_DIR}"
+
+METERED="0"
+if command -v busctl >/dev/null 2>&1; then
+  RAW_METERED="$(busctl get-property org.freedesktop.NetworkManager /org/freedesktop/NetworkManager org.freedesktop.NetworkManager Metered 2>/dev/null | awk '{print $2}' || echo 0)"
+  # NetworkManager NM_METERED_YES=1, NM_METERED_GUESS_YES=3
+  if [[ "${RAW_METERED}" == "1" || "${RAW_METERED}" == "3" ]]; then
+    METERED="1"
+  fi
+fi
+
+if [[ "${FORCE}" != "1" ]]; then
+  if [[ "${METERED}" == "1" ]]; then
+    echo "SKIPPED_METERED"
+    exit 0
+  fi
+  if command -v nm-online >/dev/null 2>&1; then
+    if ! nm-online -q -t 15 >/dev/null 2>&1; then
+      echo "SKIPPED_OFFLINE"
+      exit 0
+    fi
+  fi
+fi
+
+python3 - "${STATUS_FILE}" "${FORCE}" "${METERED}" "INJAN-STUDIO/POLARIZ-LITE" <<'PY'
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.request
+
+status_path = sys.argv[1]
+force = sys.argv[2] == "1"
+is_metered = sys.argv[3] == "1"
+repo_path = sys.argv[4]
+now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+def write_status(data: dict) -> None:
+    os.makedirs(os.path.dirname(status_path), exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".status-", dir=os.path.dirname(status_path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+            fh.write("\n")
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, status_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+def read_prev() -> dict:
+    try:
+        with open(status_path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+
+def extract_version(spec) -> str:
+    if not isinstance(spec, dict):
+        return ""
+    image = spec.get("image") or {}
+    version = image.get("version") or ""
+    if version:
+        return str(version)
+    digest = image.get("imageDigest") or ""
+    if isinstance(digest, str) and ":" in digest:
+        return digest.split(":")[-1][:12]
+    return ""
+
+def human_size(num_bytes: int) -> str:
+    if num_bytes <= 0:
+        return ""
+    units = ["B", "KB", "MB", "GB"]
+    val = float(num_bytes)
+    for unit in units:
+        if val < 1024 or unit == "GB":
+            return f"{val:.0f} {unit}" if unit in ("B", "KB") else f"{val:.1f} {unit}"
+        val /= 1024.0
+    return ""
+
+def parse_size_bytes(raw: str) -> int:
+    s = (raw or "").strip().replace(",", "")
+    if not s:
+        return 0
+    m = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*([KMGT]?i?B)$", s, re.I)
+    if not m:
+        return 0
+    val = float(m.group(1))
+    unit = m.group(2).upper()
+    mult = {
+        "B": 1,
+        "KB": 1000,
+        "KIB": 1024,
+        "MB": 1000 ** 2,
+        "MIB": 1024 ** 2,
+        "GB": 1000 ** 3,
+        "GIB": 1024 ** 3,
+        "TB": 1000 ** 4,
+        "TIB": 1024 ** 4,
+    }.get(unit, 1)
+    return int(val * mult)
+
+def fetch_app_updates() -> tuple[list[dict], int]:
+    apps = []
+    total_bytes = 0
+    try:
+        proc = subprocess.run(
+            [
+                "flatpak", "remote-ls", "--system", "--updates",
+                "--columns=application,name,version,download-size",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        if proc.returncode != 0:
+            return [], 0
+        for line in proc.stdout.splitlines():
+            parts = line.split("\t")
+            if not parts or not parts[0].strip():
+                continue
+            app_id = parts[0].strip()
+            name = (parts[1].strip() if len(parts) > 1 and parts[1].strip() else app_id.split(".")[-1])
+            ver = parts[2].strip() if len(parts) > 2 else ""
+            raw_size = parts[3].strip() if len(parts) > 3 else ""
+            size_bytes = parse_size_bytes(raw_size)
+            total_bytes += size_bytes
+            apps.append({
+                "id": app_id,
+                "name": name,
+                "version": ver,
+                "sizeBytes": size_bytes,
+                "sizeText": human_size(size_bytes) or raw_size,
+            })
+    except Exception:
+        return [], 0
+    return apps, total_bytes
+
+def fetch_release_notes() -> tuple[str, list[str]]:
+    if not repo_path or "/" not in repo_path:
+        return "", []
+    url = f"https://api.github.com/repos/{repo_path}/releases/latest"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "Polariz-Software-Update",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        title = str(data.get("name") or data.get("tag_name") or "").strip()
+        body = str(data.get("body") or "")
+        notes = []
+        for raw_line in body.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or line.startswith("<!--"):
+                continue
+            line = re.sub(r"^[-*•]\s+", "", line)
+            line = re.sub(r"`([^`]+)`", r"\1", line)
+            line = re.sub(r"\*\*([^*]+)\*\*", r"\1", line)
+            if len(line) > 110:
+                line = line[:107].rstrip() + "..."
+            if line:
+                notes.append(line)
+            if len(notes) >= 4:
+                break
+        return title, notes
+    except Exception:
+        return "", []
+
+current_version = ""
+staged_version = ""
+has_staged = False
+os_available = False
+os_next_version = ""
+os_size_text = ""
+error_msg = ""
+
+# 1. Inspect current & staged OS state
+try:
+    st_proc = subprocess.run(
+        ["bootc", "status", "--json"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if st_proc.returncode == 0 and st_proc.stdout.strip():
+        st = json.loads(st_proc.stdout)
+        status_obj = st.get("status") or {}
+        booted = status_obj.get("booted") or {}
+        staged = status_obj.get("staged") or None
+        current_version = extract_version(booted)
+        if staged:
+            has_staged = True
+            staged_version = extract_version(staged)
+except Exception:
+    pass
+
+# 2. Check Flatpak system app updates (tiny metadata only)
+apps, apps_total_bytes = fetch_app_updates()
+apps_size_text = human_size(apps_total_bytes)
+
+# 3. Check OS image update if not already staged
+if not has_staged:
+    try:
+        chk = subprocess.run(
+            ["bootc", "upgrade", "--check"],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        combined = (chk.stdout + "\n" + chk.stderr).strip()
+        lower = combined.lower()
+
+        if chk.returncode != 0:
+            if not force and not apps:
+                prev = read_prev()
+                if prev:
+                    print("SKIPPED_ERROR")
+                    sys.exit(0)
+            if "unauthorized" in lower or "denied" in lower or "403" in lower:
+                error_msg = "The update server couldn't be reached right now. Please try again later."
+            else:
+                error_msg = "Couldn't check for system updates. Please make sure you are connected to the internet."
+        else:
+            no_changes = (
+                "no changes in:" in lower
+                or "no update" in lower
+                or "up to date" in lower
+                or "image is current" in lower
+            )
+            os_available = (
+                "update available" in lower
+                or "queued for next boot" in lower
+                or (not no_changes and bool(re.search(r"digest:|version:", lower)))
+            )
+            if os_available:
+                m_ver = re.search(r"Version:\s*(\S+)", combined)
+                if m_ver:
+                    os_next_version = m_ver.group(1)
+                else:
+                    m_dig = re.search(r"sha256:([a-f0-9]{12})", combined)
+                    if m_dig:
+                        os_next_version = m_dig.group(1)
+                m_size = re.search(r"([0-9]+(?:\.[0-9]+)?\s*[KMG]i?B)", combined)
+                if m_size:
+                    os_size_text = m_size.group(1)
+    except subprocess.TimeoutExpired:
+        error_msg = "Checking for updates timed out. Your internet connection may be slow right now."
+
+# 4. Pull short "What's new" notes only when an OS update is available and not on metered auto-check
+release_title = ""
+release_notes = []
+if os_available and (force or not is_metered):
+    release_title, release_notes = fetch_release_notes()
+
+if has_staged:
+    state = "staged"
+    summary = "An update has finished downloading and will apply when you restart."
+elif os_available or apps:
+    state = "available"
+    if os_available and apps:
+        summary = f"Includes a new Polariz-Lite update plus {len(apps)} app update{'s' if len(apps) != 1 else ''}."
+    elif os_available:
+        summary = "Includes the latest Polariz-Lite improvements, fixes, and security updates."
+    else:
+        summary = f"{len(apps)} app update{'s are' if len(apps) != 1 else ' is'} ready to install. No restart needed."
+elif error_msg:
+    state = "error"
+    summary = ""
+else:
+    state = "up-to-date"
+    summary = "Polariz-Lite and your apps are up to date."
+
+write_status({
+    "state": state,
+    "available": os_available or bool(apps),
+    "osAvailable": os_available,
+    "staged": has_staged,
+    "metered": is_metered,
+    "currentVersion": current_version,
+    "nextVersion": (staged_version if has_staged else os_next_version),
+    "osSizeText": os_size_text,
+    "apps": apps,
+    "appsSizeText": apps_size_text,
+    "releaseTitle": release_title,
+    "releaseNotes": release_notes,
+    "checkedAt": now_iso,
+    "summary": summary,
+    "error": error_msg,
+})
+print(f"STATE={state}")
+sys.exit(1 if state == "error" and force else 0)
+PY

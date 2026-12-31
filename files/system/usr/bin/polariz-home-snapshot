@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Creates rolling read-only Btrfs snapshots of /var/home (or /home) and prunes old ones.
+# Exits cleanly with 0 if the home directory is not on a Btrfs subvolume.
+set -euo pipefail
+
+REASON="${1:-hourly}"
+REASON="${REASON//[^a-zA-Z0-9_-]/}"
+KEEP="12"
+
+HOME_SUBVOL=""
+for candidate in /var/home /home; do
+  if [[ -d "$candidate" ]] && btrfs subvolume show "$candidate" >/dev/null 2>&1; then
+    HOME_SUBVOL="$candidate"
+    break
+  fi
+done
+
+if [[ -z "$HOME_SUBVOL" ]]; then
+  echo "INFO: No Btrfs subvolume detected at /var/home or /home; skipping snapshot."
+  exit 0
+fi
+
+SNAP_DIR="${HOME_SUBVOL}/.polariz-snapshots"
+if [[ ! -d "$SNAP_DIR" ]]; then
+  btrfs subvolume create "$SNAP_DIR" >/dev/null 2>&1 || mkdir -p "$SNAP_DIR"
+  chmod 0700 "$SNAP_DIR"
+fi
+
+STAMP="$(date +%Y%m%d-%H%M%S)"
+TARGET="${SNAP_DIR}/home-${REASON}-${STAMP}"
+
+sync
+btrfs subvolume snapshot -r "$HOME_SUBVOL" "$TARGET" >/dev/null
+echo "Created read-only snapshot: ${TARGET}"
+
+# Prune older snapshots beyond KEEP count
+mapfile -t SNAPS < <(find "$SNAP_DIR" -mindepth 1 -maxdepth 1 -type d -name 'home-*' | sort)
+TOTAL="${#SNAPS[@]}"
+if (( TOTAL > KEEP )); then
+  DELETE_COUNT=$(( TOTAL - KEEP ))
+  for (( i = 0; i < DELETE_COUNT; i++ )); do
+    btrfs subvolume delete "${SNAPS[$i]}" >/dev/null 2>&1 || true
+  done
+  echo "Pruned ${DELETE_COUNT} old snapshot(s); keeping latest ${KEEP}."
+fi

@@ -1,0 +1,100 @@
+# BlueBuild v1 recipe for Polariz-Lite
+# Base: Fedora Kinoite (GTS tag reduces large bandwidth-heavy rebases)
+# Schema reference: https://blue-build.org/reference/recipe/
+
+name: polariz-lite
+description: "Power-resilient, low-data Fedora Kinoite desktop for low-end PCs · Polariz OS family."
+base-image: ghcr.io/blue-build/base-images/fedora-kinoite
+image-version: gts
+alt-tags:
+  - testing
+
+modules:
+  # 1. Layer resilience, power, thermal, and storage diagnostics packages (dnf5 module for Fedora 44+)
+  #    and remove KDE Welcome Center (plasma-welcome) so it is never pre-installed.
+  #    Placed first so heavy RPM layers stay cached during small theme/wallpaper/config updates.
+  - type: dnf
+    install:
+      packages:
+        - tuned
+        - tuned-ppd
+        - thermald
+        - smartmontools
+        - powertop
+        - nut-client
+        - earlyoom
+        - btrfs-progs
+        - zram-generator-defaults
+        - python3
+        - glib2
+        - qt6-qttools
+        - pipewire
+        - plymouth-plugin-script
+        - plymouth-plugin-label
+        - python3-pyqt6-base
+        - avahi
+        - avahi-tools
+        - skopeo
+        - git
+        - python3-pip
+    remove:
+      packages:
+        - plasma-welcome
+
+  # 2. Pre-configure LibreOffice & chosen offline/low-data Flatpak apps
+  # Note: Firefox stays as the system RPM so /etc/firefox/policies/policies.json
+  # applies immediately and saves ~90 MB of duplicate runtime download.
+  - type: default-flatpaks
+    configurations:
+      - notify: false
+        scope: system
+        install:
+          - org.libreoffice.LibreOffice
+          - org.kiwix.desktop
+          - com.calibre_ebook.calibre
+          - net.ankiweb.Anki
+          - org.localsend.localsend_app
+          - org.mozilla.Thunderbird
+          - org.keepassxc.KeePassXC
+          - org.videolan.VLC
+          - org.gimp.GIMP
+          - com.vscodium.codium
+          - com.transmissionbt.Transmission
+
+  # 3. Bundle Y.O.T.A. & Python venv before files/system so theme tweaks stay lightweight
+  - type: script
+    scripts:
+      - install-yota.sh
+
+  # 4. Copy system configs, TuneD profiles, systemd units, icons, wallpapers, and theme files into /
+  - type: files
+    files:
+      - source: system
+        destination: /
+
+  # 5. Enable resilience & power-efficiency systemd units (after files/system places unit files)
+  - type: systemd
+    system:
+      enabled:
+        - tuned.service
+        - tuned-ppd.service
+        - thermald.service
+        - smartd.service
+        - btrfs-resilient-remount.service
+        - earlyoom.service
+        - polariz-home-snapshot.timer
+        - polariz-update-check.timer
+    user:
+      enabled:
+        - polariz-power-watch.service
+
+  # 6. Apply safe remix branding, permissions, validation & set default Plymouth theme
+  - type: script
+    scripts:
+      - configure-os.sh
+
+  # 7. Rebuild initramfs so the Polariz Plymouth animation appears during early boot
+  - type: initramfs
+
+  # 8. Enable container image signing policy (required for cosign verification)
+  - type: signing

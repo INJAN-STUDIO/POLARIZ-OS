@@ -1,0 +1,97 @@
+name: Approve & Promote Fedora Update to Stable
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+  issues: write
+
+jobs:
+  promote:
+    name: Promote :testing to :gts
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        !github.event.issue.pull_request &&
+        github.event.issue.state == 'open' &&
+        contains(github.event.issue.labels.*.name, 'polariz-update') &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+        startsWith(github.event.comment.body, '/approve')
+      )
+    steps:
+      - name: Validate exact /approve command
+        id: guard
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          TRIMMED="$(printf '%s' "${COMMENT_BODY}" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          if [[ "${TRIMMED}" == "/approve" ]]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Comment was not an exact /approve command. Skipping."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install skopeo
+        if: steps.guard.outputs.ok == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq skopeo
+
+      - name: Install cosign CLI
+        if: steps.guard.outputs.ok == 'true'
+        uses: sigstore/cosign-installer@v3
+
+      - name: Log in to GHCR
+        if: steps.guard.outputs.ok == 'true'
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          printf '%s' "${REGISTRY_TOKEN}" | skopeo login ghcr.io -u "${ACTOR}" --password-stdin
+          printf '%s' "${REGISTRY_TOKEN}" | cosign login ghcr.io -u "${ACTOR}" --password-stdin
+
+      - name: Promote exact :testing manifest to :gts and :latest
+        id: copy
+        if: steps.guard.outputs.ok == 'true'
+        env:
+          IMAGE_BASE: ghcr.io/injan-studio/polariz-lite
+          COSIGN_PRIVATE_KEY: ${{ secrets.SIGNING_SECRET }}
+          COSIGN_PASSWORD: ""
+        run: |
+          set -euo pipefail
+          DIGEST="$(skopeo inspect --format '{{.Digest}}' "docker://${IMAGE_BASE}:testing")"
+          if [[ -z "${DIGEST}" ]]; then
+            echo "Could not find ${IMAGE_BASE}:testing" >&2
+            exit 1
+          fi
+          skopeo copy --all --preserve-digests "docker://${IMAGE_BASE}@${DIGEST}" "docker://${IMAGE_BASE}:gts"
+          skopeo copy --all --preserve-digests "docker://${IMAGE_BASE}@${DIGEST}" "docker://${IMAGE_BASE}:latest"
+          if [[ -n "${COSIGN_PRIVATE_KEY}" ]]; then
+            cosign sign --yes --key env://COSIGN_PRIVATE_KEY "${IMAGE_BASE}@${DIGEST}"
+          fi
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Close approval issue with confirmation
+        if: steps.guard.outputs.ok == 'true' && github.event_name == 'issue_comment'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          DIGEST: ${{ steps.copy.outputs.digest }}
+          IMAGE_BASE: ghcr.io/injan-studio/polariz-lite
+        run: |
+          set -euo pipefail
+          gh issue comment "${ISSUE_NUMBER}" --repo "${REPO}" --body "Approved and promoted to **`:gts`** and **`:latest`** (`${IMAGE_BASE}@${DIGEST}`). Users will now see this update automatically."
+          gh issue close "${ISSUE_NUMBER}" --repo "${REPO}"

@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=Polariz
+Description=Polariz logo
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/polariz
+ScriptFile=/usr/share/plymouth/themes/polariz/polariz.script

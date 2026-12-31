@@ -1,0 +1,104 @@
+name: Check Upstream Fedora Updates
+on:
+  schedule:
+    # Weekly check every Sunday at 04:00 UTC — builds ONLY to :testing and pings your phone
+    - cron: '0 4 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+  issues: write
+
+jobs:
+  check:
+    name: Check upstream Fedora Kinoite GTS
+    runs-on: ubuntu-latest
+    outputs:
+      has_update: ${{ steps.compare.outputs.has_update }}
+      digest: ${{ steps.compare.outputs.digest }}
+    steps:
+      - name: Check for newer upstream digest
+        id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if ! command -v skopeo >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq skopeo
+          fi
+
+          UPSTREAM_DIGEST="$(skopeo inspect --format '{{.Digest}}' docker://ghcr.io/blue-build/base-images/fedora-kinoite:gts)"
+          echo "Upstream fedora-kinoite:gts digest: ${UPSTREAM_DIGEST}"
+
+          if [[ -z "${UPSTREAM_DIGEST}" ]]; then
+            echo "has_update=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Avoid duplicate alerts if we already opened, approved, or skipped this exact digest
+          EXISTING="$(gh issue list --repo "${REPO}" --label polariz-update --state all --limit 30 --json body --jq '.[].body' || true)"
+          if echo "${EXISTING}" | grep -qF "fedora-digest: ${UPSTREAM_DIGEST}"; then
+            echo "Already notified for ${UPSTREAM_DIGEST}. Skipping."
+            echo "has_update=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "digest=${UPSTREAM_DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "has_update=true" >> "$GITHUB_OUTPUT"
+
+  build-testing:
+    name: Build & Sign :testing Image
+    needs: check
+    if: needs.check.outputs.has_update == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build :testing image (never touches :gts users)
+        uses: blue-build/github-action@v1
+        with:
+          recipe: recipe-testing.yml
+          cosign_private_key: ${{ secrets.SIGNING_SECRET }}
+          registry_token: ${{ github.token }}
+
+  notify:
+    name: Alert owner on GitHub (phone + email)
+    needs: [check, build-testing]
+    if: needs.check.outputs.has_update == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Open approval issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DIGEST: ${{ needs.check.outputs.digest }}
+          IMAGE_BASE: ghcr.io/injan-studio/polariz-lite
+          OS_NAME: "Polariz-Lite"
+        run: |
+          set -euo pipefail
+          SHORT_DIGEST="${DIGEST:7:12}"
+          gh label create polariz-update --repo "${REPO}" --force --color 06b6d4 --description "Pending Fedora update for Polariz OS"
+
+          BODY_FILE="$(mktemp)"
+          cat <<EOF > "${BODY_FILE}"
+          A newer upstream Fedora Kinoite GTS update is built and ready in **`:testing`**. Users on **`:gts`** have **not** received it yet.
+
+          ### Optional: test on your VM first
+          ```bash
+          sudo bootc switch ${IMAGE_BASE}:testing
+          ```
+
+          ### Approve from your phone (or email reply)
+          - Reply **`/approve`** to this issue to publish this exact tested build to **`:gts`** for all users.
+          - Or **close this issue** to skip this update.
+
+          <!-- fedora-digest: ${DIGEST} -->
+          EOF
+
+          gh issue create \
+            --repo "${REPO}" \
+            --title "New Fedora update ready for ${OS_NAME} (${SHORT_DIGEST})" \
+            --label polariz-update \
+            --body-file "${BODY_FILE}"

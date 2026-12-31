@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Polariz Theme First-Login Setup
+Comment=Applies Polariz Glass v12.1 theme and Shoreline layout once for new users
+Exec=/usr/bin/polariz-first-login.sh
+OnlyShowIn=KDE;
+X-KDE-Autostart-Phase=2
+NoDisplay=true

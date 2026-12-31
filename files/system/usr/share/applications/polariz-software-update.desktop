@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Software Update
+GenericName=Polariz-Lite Software Update
+Comment=Update Polariz-Lite and your apps in one window without using the terminal
+Exec=/usr/bin/polariz-software-update --gui
+Icon=polariz-logo-icon
+Terminal=false
+Categories=System;Settings;
+StartupNotify=true
+Keywords=update;upgrade;polariz;software;apps;system;

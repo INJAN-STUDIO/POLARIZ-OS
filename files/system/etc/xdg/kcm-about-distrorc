@@ -1,0 +1,5 @@
+[General]
+LogoPath=/usr/share/pixmaps/polariz-logo.png
+Variant=Polariz Glass v12.1
+Website=https://github.com/INJAN-STUDIO/POLARIZ-LITE
+UseOSReleaseVersion=true

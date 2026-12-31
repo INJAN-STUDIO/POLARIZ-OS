@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# Locked-down upgrade helper for Polariz-Lite Software Update.
+# Accepts ONLY: (no args) / --mode=all / --mode=os / --mode=apps
+# Runs bootc upgrade and/or flatpak update under flock, then updates status.json.
+set -euo pipefail
+
+MODE="all"
+if [[ $# -gt 1 ]]; then
+  echo "ERROR: Too many arguments." >&2
+  exit 2
+elif [[ $# -eq 1 ]]; then
+  case "$1" in
+    --mode=all) MODE="all" ;;
+    --mode=os) MODE="os" ;;
+    --mode=apps) MODE="apps" ;;
+    *)
+      echo "ERROR: Invalid argument." >&2
+      exit 2
+      ;;
+  esac
+fi
+
+LOCK_FILE="/run/polariz-update.lock"
+STATE_DIR="/var/lib/polariz-update"
+STATUS_FILE="${STATE_DIR}/status.json"
+mkdir -p "${STATE_DIR}"
+
+exec 9>"${LOCK_FILE}"
+if ! flock -n 9; then
+  echo "ERROR: An update is already in progress." >&2
+  exit 3
+fi
+
+APP_RC=0
+OS_RC=0
+
+if [[ "${MODE}" == "all" || "${MODE}" == "apps" ]]; then
+  if command -v flatpak >/dev/null 2>&1; then
+    echo "POLARIZ_STAGE=apps"
+    # Try GPG-verified nearby Polariz PC on local Wi-Fi using Flatpak's native collection-id mirror support.
+    # Never modifies the primary flathub remote URL (100% power-cut safe) and keeps GPG verification enabled.
+    PEER_URL=""
+    if [[ -x /usr/libexec/polariz-lan-discover ]]; then
+      PEER_URL="$(/usr/libexec/polariz-lan-discover 2>/dev/null | python3 -c 'import json,sys; ps=json.load(sys.stdin); print(next((p["baseUrl"] for p in ps if p.get("hasFlatpakRepo")), ""))' 2>/dev/null || true)"
+    fi
+    ADDED_LAN_PEER="0"
+    if [[ -n "${PEER_URL}" && -f /var/lib/flatpak/repo/flathub.trustedkeys.gpg ]]; then
+      echo "Found nearby Polariz-Lite PC sharing apps at ${PEER_URL} (GPG-verified)."
+      if flatpak remote-add --if-not-exists --system --gpg-import=/var/lib/flatpak/repo/flathub.trustedkeys.gpg --collection-id=org.flathub.Stable polariz-lan-peer "${PEER_URL}/flatpak" >/dev/null 2>&1; then
+        ADDED_LAN_PEER="1"
+      fi
+    fi
+    set +e
+    flatpak update --system -y --noninteractive 2>&1
+    APP_RC=$?
+    set -e
+    if [[ "${ADDED_LAN_PEER}" == "1" ]]; then
+      flatpak remote-delete --system --force polariz-lan-peer >/dev/null 2>&1 || true
+    fi
+  fi
+fi
+
+if [[ "${MODE}" == "all" || "${MODE}" == "os" ]]; then
+  echo "POLARIZ_STAGE=os"
+  set +e
+  bootc upgrade 2>&1
+  OS_RC=$?
+  set -e
+fi
+
+if [[ "${APP_RC}" -eq 0 && "${OS_RC}" -eq 0 ]]; then
+  python3 - "${STATUS_FILE}" "${MODE}" <<'PY'
+import datetime
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+status_path = sys.argv[1]
+mode = sys.argv[2]
+now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+def read_prev():
+    try:
+        with open(status_path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+
+def extract_version(spec):
+    if not isinstance(spec, dict):
+        return ""
+    image = spec.get("image") or {}
+    v = image.get("version") or ""
+    if v:
+        return str(v)
+    d = image.get("imageDigest") or ""
+    if isinstance(d, str) and ":" in d:
+        return d.split(":")[-1][:12]
+    return ""
+
+prev = read_prev()
+current_ver = prev.get("currentVersion", "")
+next_ver = prev.get("nextVersion", "")
+staged = False
+
+try:
+    st_proc = subprocess.run(["bootc", "status", "--json"], capture_output=True, text=True, timeout=30)
+    if st_proc.returncode == 0 and st_proc.stdout.strip():
+        st = json.loads(st_proc.stdout).get("status") or {}
+        current_ver = extract_version(st.get("booted") or {})
+        st_obj = st.get("staged") or None
+        if st_obj:
+            staged = True
+            next_ver = extract_version(st_obj)
+except Exception:
+    pass
+
+remaining_apps = [] if mode in ("all", "apps") else (prev.get("apps") or [])
+os_still_available = False if mode in ("all", "os") or staged else bool(prev.get("osAvailable"))
+
+if staged:
+    state = "staged"
+    summary = "Update installed! Restart your computer to apply the new version."
+elif os_still_available or remaining_apps:
+    state = "available"
+    summary = "Remaining updates are ready when you are."
+else:
+    state = "up-to-date"
+    summary = "Everything is up to date!"
+
+data = {
+    "state": state,
+    "available": os_still_available or bool(remaining_apps),
+    "osAvailable": os_still_available,
+    "staged": staged,
+    "metered": bool(prev.get("metered", False)),
+    "currentVersion": current_ver,
+    "nextVersion": next_ver if staged or os_still_available else "",
+    "osSizeText": prev.get("osSizeText", "") if os_still_available else "",
+    "apps": remaining_apps,
+    "appsSizeText": "" if not remaining_apps else prev.get("appsSizeText", ""),
+    "releaseTitle": prev.get("releaseTitle", "") if os_still_available else "",
+    "releaseNotes": prev.get("releaseNotes", []) if os_still_available else [],
+    "checkedAt": now_iso,
+    "summary": summary,
+    "error": "",
+}
+
+fd, tmp_path = tempfile.mkstemp(prefix=".status-", dir=os.path.dirname(status_path))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+        fh.write("\n")
+    os.chmod(tmp_path, 0o644)
+    os.replace(tmp_path, status_path)
+finally:
+    if os.path.exists(tmp_path):
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+PY
+  echo "POLARIZ_STAGE=done"
+  exit 0
+else
+  echo "POLARIZ_STAGE=error"
+  if [[ "${OS_RC}" -ne 0 ]]; then
+    exit "${OS_RC}"
+  fi
+  exit "${APP_RC}"
+fi

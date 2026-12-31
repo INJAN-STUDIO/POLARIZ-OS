@@ -1,0 +1,30 @@
+name: Build Polariz-Lite BlueBuild Image
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'README.md'
+      - '**.md'
+      - 'recipes/recipe-testing.yml'
+      - '.github/workflows/check-fedora-update.yml'
+      - '.github/workflows/promote-fedora-update.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+jobs:
+  bluebuild:
+    name: Build & Sign Image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build custom image
+        uses: blue-build/github-action@v1
+        with:
+          recipe: recipe.yml
+          cosign_private_key: ${{ secrets.SIGNING_SECRET }}
+          registry_token: ${{ github.token }}
+          pr_event_number: ${{ github.event.number }}

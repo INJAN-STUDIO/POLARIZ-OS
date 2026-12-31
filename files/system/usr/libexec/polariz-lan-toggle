@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Locked-down root helper toggling local PC-to-PC update sharing on private LAN subnets only.
+set -euo pipefail
+
+ACTION="${1:-}"
+if [[ "${ACTION}" != "--enable" && "${ACTION}" != "--disable" ]]; then
+  echo "Usage: polariz-lan-toggle --enable | --disable" >&2
+  exit 2
+fi
+
+SERVICE="polariz-lan-share.service"
+PORT="8787"
+SUBNETS=("10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16")
+
+mkdir -p /var/lib/polariz-share/os
+chmod 0755 /var/lib/polariz-share /var/lib/polariz-share/os
+
+if [[ "${ACTION}" == "--enable" ]]; then
+  if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
+    DEFAULT_ZONE="$(firewall-cmd --get-default-zone 2>/dev/null || echo public)"
+    for cidr in "${SUBNETS[@]}"; do
+      RULE="rule family=\"ipv4\" source address=\"${cidr}\" port port=\"${PORT}\" protocol=\"tcp\" accept"
+      firewall-cmd --zone="${DEFAULT_ZONE}" --add-rich-rule="${RULE}" --permanent >/dev/null 2>&1 || true
+    done
+    firewall-cmd --reload >/dev/null 2>&1 || true
+  fi
+  systemctl enable --now avahi-daemon.service >/dev/null 2>&1 || true
+  systemctl enable --now "${SERVICE}"
+  echo "LAN_SHARE=enabled"
+else
+  systemctl disable --now "${SERVICE}" >/dev/null 2>&1 || true
+  if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
+    DEFAULT_ZONE="$(firewall-cmd --get-default-zone 2>/dev/null || echo public)"
+    for cidr in "${SUBNETS[@]}"; do
+      RULE="rule family=\"ipv4\" source address=\"${cidr}\" port port=\"${PORT}\" protocol=\"tcp\" accept"
+      firewall-cmd --zone="${DEFAULT_ZONE}" --remove-rich-rule="${RULE}" --permanent >/dev/null 2>&1 || true
+    done
+    firewall-cmd --reload >/dev/null 2>&1 || true
+  fi
+  echo "LAN_SHARE=disabled"
+fi

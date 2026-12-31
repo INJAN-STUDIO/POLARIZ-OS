@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Optional helper: saves the latest signed Polariz-Lite OS update once as an offline bundle
+# in /var/lib/polariz-share/os/ so nearby Polariz PCs (or a USB drive) can update with 0 MB data.
+set -euo pipefail
+
+if ! command -v skopeo >/dev/null 2>&1; then
+  echo "skopeo is required to export an offline OS update bundle." >&2
+  exit 1
+fi
+
+OUT_DIR="/var/lib/polariz-share/os"
+STAMP="$(date -u +%Y%m%d)"
+OUT_FILE="${OUT_DIR}/polariz-lite-${STAMP}.ociarchive"
+
+mkdir -p "${OUT_DIR}"
+echo "Downloading signed image once to ${OUT_FILE}..."
+skopeo copy "docker://ghcr.io/injan-studio/polariz-lite:gts" "oci-archive:${OUT_FILE}"
+chmod 0644 "${OUT_FILE}"
+echo "Saved! Turn on 'Share updates with nearby Polariz PCs' in Software Update -> Preferences to share it over Wi-Fi."

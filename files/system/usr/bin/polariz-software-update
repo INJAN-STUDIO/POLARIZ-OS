@@ -1,0 +1,953 @@
+#!/usr/bin/env python3
+"""
+Polariz-Lite Software Update — unified OS + app graphical updater & tray notifier.
+  --watch : quiet background session notifier + taskbar tray icon dot
+  --gui   : friendly macOS/Windows-style Software Update window
+"""
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+from PyQt6.QtCore import QProcess, Qt, QTimer
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMenu,
+    QProgressBar,
+    QPushButton,
+    QSystemTrayIcon,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+OS_NAME = "Polariz-Lite"
+ACCENT = "#6eebff"
+ACCENT_RGB = "110,235,255"
+IMAGE_REF = "ghcr.io/injan-studio/polariz-lite:gts"
+AUTO_CHECK_DEFAULT = True
+STATUS_FILE = "/var/lib/polariz-update/status.json"
+CACHE_DIR = os.path.expanduser("~/.cache/polariz-update")
+NOTIFIED_FILE = os.path.join(CACHE_DIR, "last-notified.json")
+SETTINGS_DIR = os.path.expanduser("~/.config/polariz-update")
+SETTINGS_FILE = os.path.join(SETTINGS_DIR, "settings.json")
+LOGO_PATH = "/usr/share/pixmaps/polariz-logo.png"
+
+
+def load_settings() -> dict:
+    defaults = {
+        "autoCheck": AUTO_CHECK_DEFAULT,
+        "wifiOnly": True,
+    }
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+            if isinstance(data, dict):
+                defaults.update(data)
+    except Exception:
+        pass
+    return defaults
+
+
+def save_settings(settings: dict) -> None:
+    os.makedirs(SETTINGS_DIR, exist_ok=True)
+    with open(SETTINGS_FILE, "w", encoding="utf-8") as fh:
+        json.dump(settings, fh, indent=2)
+
+
+def load_status() -> dict:
+    try:
+        with open(STATUS_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {
+        "state": "up-to-date",
+        "available": False,
+        "osAvailable": False,
+        "staged": False,
+        "metered": False,
+        "currentVersion": "",
+        "nextVersion": "",
+        "osSizeText": "",
+        "apps": [],
+        "appsSizeText": "",
+        "releaseTitle": "",
+        "releaseNotes": [],
+        "checkedAt": "",
+        "summary": f"{OS_NAME} checks quietly for updates in the background.",
+        "error": "",
+    }
+
+
+def format_checked_time(iso_str: str) -> str:
+    if not iso_str:
+        return "Not checked yet"
+    try:
+        dt = datetime.datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        local_dt = dt.astimezone()
+        return local_dt.strftime("%b %d, %Y at %I:%M %p").replace(" 0", " ")
+    except Exception:
+        return "Recently"
+
+
+def load_notified() -> dict:
+    try:
+        with open(NOTIFIED_FILE, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+
+
+def save_notified(key: str, snooze_until: float = 0.0) -> None:
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    with open(NOTIFIED_FILE, "w", encoding="utf-8") as fh:
+        json.dump({"key": key, "snoozeUntil": snooze_until}, fh)
+
+
+def snooze_tomorrow(current_key: str) -> None:
+    save_notified(current_key, snooze_until=time.time() + 86400.0)
+
+
+def trigger_reboot() -> None:
+    try:
+        res = subprocess.run(
+            ["qdbus6", "org.kde.LogoutPrompt", "/LogoutPrompt", "promptReboot"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if res.returncode == 0:
+            return
+    except Exception:
+        pass
+    subprocess.Popen(["systemctl", "reboot"])
+
+
+def spawn_gui() -> None:
+    subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__), "--gui"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def build_tray_icon(dot_color: str | None = None) -> QIcon:
+    size = 64
+    pix = QPixmap(size, size)
+    pix.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    if os.path.exists(LOGO_PATH):
+        base = QPixmap(LOGO_PATH).scaled(
+            size - 6, size - 6,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        painter.drawPixmap((size - base.width()) // 2, (size - base.height()) // 2, base)
+    else:
+        painter.setBrush(QColor(ACCENT))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawEllipse(10, 10, size - 20, size - 20)
+    if dot_color:
+        painter.setBrush(QColor("#07101d"))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawEllipse(size - 24, 2, 22, 22)
+        painter.setBrush(QColor(dot_color))
+        painter.drawEllipse(size - 21, 5, 16, 16)
+    painter.end()
+    return QIcon(pix)
+
+
+class UpdateWatcher(QApplication):
+    """Quiet session watcher with native KDE notifications + taskbar tray dot."""
+
+    def __init__(self, argv):
+        super().__init__(argv)
+        self.setQuitOnLastWindowClosed(False)
+        self._notif_proc: QProcess | None = None
+        self._notif_kind = ""
+        self._notif_key = ""
+        self.tray: QSystemTrayIcon | None = None
+
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray = QSystemTrayIcon(build_tray_icon(None), self)
+            self.tray.setToolTip(f"{OS_NAME} Software Update")
+            menu = QMenu()
+            open_act = menu.addAction("Open Software Update")
+            open_act.triggered.connect(spawn_gui)
+            check_act = menu.addAction("Check for Updates")
+            check_act.triggered.connect(self._manual_bg_check)
+            snooze_act = menu.addAction("Remind me tomorrow")
+            snooze_act.triggered.connect(lambda: snooze_tomorrow(self._current_key(load_status())))
+            self.tray.setContextMenu(menu)
+            self.tray.activated.connect(self._on_tray_activated)
+
+        QTimer.singleShot(20000, self._poll)
+        self.timer = QTimer(self)
+        self.timer.setInterval(30000)
+        self.timer.timeout.connect(self._poll)
+        self.timer.start()
+
+    def _manual_bg_check(self) -> None:
+        subprocess.Popen(
+            ["pkexec", "/usr/libexec/polariz-update-check", "--force"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def _on_tray_activated(self, reason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            spawn_gui()
+
+    def _current_key(self, status: dict) -> str:
+        state = status.get("state", "up-to-date")
+        ver = status.get("nextVersion") or "latest"
+        apps_count = len(status.get("apps") or [])
+        return f"{state}:{ver}:apps{apps_count}"
+
+    def _on_notif_finished(self, _exit_code: int, _exit_status) -> None:
+        if not self._notif_proc:
+            return
+        choice = bytes(self._notif_proc.readAllStandardOutput()).decode("utf-8", errors="replace").strip()
+        kind = self._notif_kind
+        key = self._notif_key
+        self._notif_proc = None
+        self._notif_kind = ""
+        self._notif_key = ""
+        if choice in ("update", "default"):
+            spawn_gui()
+        elif choice == "restart" and kind == "staged":
+            trigger_reboot()
+        elif choice == "tomorrow":
+            snooze_tomorrow(key)
+
+    def _send_notification(
+        self, title: str, body: str, actions: list[tuple[str, str]], kind: str, key: str
+    ) -> bool:
+        if self._notif_proc is not None:
+            return False
+        icon = LOGO_PATH if os.path.exists(LOGO_PATH) else "system-software-update"
+        if shutil.which("notify-send"):
+            args = [
+                f"--app-name={OS_NAME}",
+                f"--icon={icon}",
+                "--hint=string:desktop-entry:polariz-software-update",
+                "--expire-time=18000",
+                "--wait",
+            ]
+            for action_key, label in actions:
+                args.append(f"--action={action_key}={label}")
+            args.extend([title, body])
+            proc = QProcess(self)
+            proc.finished.connect(self._on_notif_finished)
+            self._notif_proc = proc
+            self._notif_kind = kind
+            self._notif_key = key
+            proc.start("notify-send", args)
+            return True
+        if shutil.which("gdbus"):
+            subprocess.Popen(
+                [
+                    "gdbus", "call", "--session",
+                    "--dest", "org.freedesktop.Notifications",
+                    "--object-path", "/org/freedesktop/Notifications",
+                    "--method", "org.freedesktop.Notifications.Notify",
+                    OS_NAME, "0", icon, title, body, "[]",
+                    "{'desktop-entry': <'polariz-software-update'>}",
+                    "15000",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+        return False
+
+    def _update_tray(self, status: dict) -> None:
+        if not self.tray:
+            return
+        state = status.get("state", "up-to-date")
+        if state == "staged" and status.get("staged"):
+            self.tray.setIcon(build_tray_icon("#34d399"))
+            self.tray.setToolTip(f"{OS_NAME} update ready — click to restart")
+            self.tray.show()
+        elif state == "available" and status.get("available"):
+            apps = status.get("apps") or []
+            os_av = bool(status.get("osAvailable"))
+            if os_av and apps:
+                tip = f"{OS_NAME} + {len(apps)} app updates available"
+            elif os_av:
+                tip = f"{OS_NAME} update available"
+            else:
+                tip = f"{len(apps)} app update{'s' if len(apps) != 1 else ''} available"
+            self.tray.setIcon(build_tray_icon(ACCENT))
+            self.tray.setToolTip(tip)
+            self.tray.show()
+        else:
+            self.tray.hide()
+
+    def _poll(self) -> None:
+        status = load_status()
+        self._update_tray(status)
+
+        settings = load_settings()
+        if not settings.get("autoCheck", True):
+            return
+        if settings.get("wifiOnly", True) and status.get("metered", False):
+            return
+
+        state = status.get("state", "up-to-date")
+        notif_meta = load_notified()
+        last_key = notif_meta.get("key", "")
+        snooze_until = float(notif_meta.get("snoozeUntil", 0.0) or 0.0)
+        if time.time() < snooze_until:
+            return
+
+        key = self._current_key(status)
+        if key == last_key:
+            return
+
+        if state == "available" and status.get("available"):
+            os_av = bool(status.get("osAvailable"))
+            apps = status.get("apps") or []
+            size_hint = status.get("osSizeText") or status.get("appsSizeText") or ""
+            if os_av and apps:
+                title = f"{OS_NAME} & App Updates Available"
+                body = f"New system update plus {len(apps)} app updates ready."
+            elif os_av:
+                title = f"{OS_NAME} Update Available"
+                body = "A newer version is ready. Your files and apps stay safe."
+            else:
+                title = f"{len(apps)} App Update{'s' if len(apps) != 1 else ''} Available"
+                body = "Updated apps are ready to install — no restart needed."
+            if size_hint:
+                body += f" ({size_hint})"
+            sent = self._send_notification(
+                title,
+                body,
+                [("update", "Update Now"), ("tomorrow", "Remind me tomorrow")],
+                "available",
+                key,
+            )
+            if sent:
+                save_notified(key, 0.0)
+        elif state == "staged" and status.get("staged"):
+            sent = self._send_notification(
+                "Restart to Finish Updating",
+                f"Your {OS_NAME} update is installed. Restart whenever you're ready.",
+                [("restart", "Restart Now"), ("tomorrow", "Remind me tomorrow")],
+                "staged",
+                key,
+            )
+            if sent:
+                save_notified(key, 0.0)
+
+
+class SoftwareUpdateWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(f"{OS_NAME} Software Update")
+        self.setMinimumSize(580, 500)
+        self.resize(600, 540)
+        if os.path.exists(LOGO_PATH):
+            self.setWindowIcon(QIcon(LOGO_PATH))
+
+        self.proc: QProcess | None = None
+        self.proc_mode = ""
+        self.install_mode = "all"
+        self.details_visible = False
+        self.settings_visible = False
+        self.settings = load_settings()
+
+        self.setStyleSheet(f"""
+            QMainWindow {{
+                background: #0d1522;
+                color: #f1f5f9;
+            }}
+            QLabel {{
+                color: #e2e8f0;
+                background: transparent;
+            }}
+            QFrame#card {{
+                background: rgba(20, 31, 49, 0.94);
+                border: 1px solid rgba(148, 163, 184, 0.22);
+                border-radius: 16px;
+            }}
+            QFrame#warnBox {{
+                background: rgba(245, 158, 11, 0.12);
+                border: 1px solid rgba(251, 191, 36, 0.35);
+                border-radius: 10px;
+            }}
+            QFrame#notesBox {{
+                background: rgba(15, 23, 42, 0.6);
+                border: 1px solid rgba(148, 163, 184, 0.16);
+                border-radius: 10px;
+            }}
+            QFrame#settingsBox {{
+                background: rgba(15, 23, 42, 0.85);
+                border: 1px solid rgba(148, 163, 184, 0.22);
+                border-radius: 12px;
+            }}
+            QCheckBox {{
+                color: #e2e8f0;
+                font-size: 12px;
+                spacing: 8px;
+            }}
+            QPushButton#primaryBtn {{
+                background: {ACCENT};
+                color: #06131c;
+                border: none;
+                border-radius: 10px;
+                padding: 10px 20px;
+                font-size: 13px;
+                font-weight: 700;
+            }}
+            QPushButton#primaryBtn:hover {{
+                background: rgba({ACCENT_RGB}, 0.86);
+            }}
+            QPushButton#primaryBtn:disabled {{
+                background: rgba(148, 163, 184, 0.25);
+                color: #94a3b8;
+            }}
+            QPushButton#secondaryBtn {{
+                background: rgba(148, 163, 184, 0.14);
+                color: #e2e8f0;
+                border: 1px solid rgba(148, 163, 184, 0.26);
+                border-radius: 10px;
+                padding: 10px 16px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton#secondaryBtn:hover {{
+                background: rgba(148, 163, 184, 0.22);
+            }}
+            QPushButton#linkBtn {{
+                background: transparent;
+                border: none;
+                color: #94a3b8;
+                font-size: 11px;
+                padding: 2px 4px;
+                text-align: left;
+            }}
+            QPushButton#linkBtn:hover {{
+                color: #e2e8f0;
+            }}
+            QProgressBar {{
+                background: rgba(15, 23, 42, 0.9);
+                border: 1px solid rgba(148, 163, 184, 0.2);
+                border-radius: 6px;
+                height: 10px;
+                text-align: center;
+            }}
+            QProgressBar::chunk {{
+                background: {ACCENT};
+                border-radius: 5px;
+            }}
+            QTextEdit#detailsBox {{
+                background: rgba(2, 6, 23, 0.72);
+                border: 1px solid rgba(148, 163, 184, 0.16);
+                border-radius: 8px;
+                color: #94a3b8;
+                font-family: monospace;
+                font-size: 10px;
+                padding: 6px;
+            }}
+        """)
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(24, 20, 24, 18)
+        outer.setSpacing(12)
+
+        # Header
+        header = QHBoxLayout()
+        header.setSpacing(12)
+        logo_lbl = QLabel()
+        if os.path.exists(LOGO_PATH):
+            pix = QPixmap(LOGO_PATH).scaled(
+                44, 44, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+            )
+            logo_lbl.setPixmap(pix)
+        else:
+            logo_lbl.setText("✦")
+            logo_lbl.setStyleSheet(f"font-size: 28px; color: {ACCENT};")
+        header.addWidget(logo_lbl)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(1)
+        title_lbl = QLabel("Software Update")
+        title_lbl.setStyleSheet("font-size: 20px; font-weight: 700; color: #f8fafc;")
+        self.sub_lbl = QLabel(OS_NAME)
+        self.sub_lbl.setStyleSheet("font-size: 12px; color: #94a3b8;")
+        title_col.addWidget(title_lbl)
+        title_col.addWidget(self.sub_lbl)
+        header.addLayout(title_col)
+        header.addStretch()
+
+        self.settings_btn = QPushButton("Preferences")
+        self.settings_btn.setObjectName("secondaryBtn")
+        self.settings_btn.clicked.connect(self._toggle_settings)
+        header.addWidget(self.settings_btn)
+        outer.addLayout(header)
+
+        # Collapsible Preferences panel
+        self.settings_box = QFrame()
+        self.settings_box.setObjectName("settingsBox")
+        s_layout = QVBoxLayout(self.settings_box)
+        s_layout.setContentsMargins(14, 10, 14, 10)
+        s_layout.setSpacing(6)
+        self.chk_auto = QCheckBox("Check for updates automatically")
+        self.chk_auto.setChecked(bool(self.settings.get("autoCheck", True)))
+        self.chk_auto.toggled.connect(self._save_ui_settings)
+        self.chk_wifi = QCheckBox("Only notify on Wi-Fi (skip metered mobile hotspots)")
+        self.chk_wifi.setChecked(bool(self.settings.get("wifiOnly", True)))
+        self.chk_wifi.toggled.connect(self._save_ui_settings)
+        self.chk_lan = QCheckBox("Share updates with nearby Polariz-Lite PCs")
+        self.chk_lan.setChecked(self._is_lan_share_active())
+        self.chk_lan.toggled.connect(self._toggle_lan_share)
+        self.lan_status_lbl = QLabel(self._lan_peer_summary())
+        self.lan_status_lbl.setStyleSheet("color: #94a3b8; font-size: 11px; padding-left: 22px;")
+        s_layout.addWidget(self.chk_auto)
+        s_layout.addWidget(self.chk_wifi)
+        s_layout.addWidget(self.chk_lan)
+        s_layout.addWidget(self.lan_status_lbl)
+        self.settings_box.hide()
+        outer.addWidget(self.settings_box)
+
+        # Main Card
+        card = QFrame()
+        card.setObjectName("card")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(20, 18, 20, 16)
+        card_layout.setSpacing(10)
+
+        top_row = QHBoxLayout()
+        self.badge_lbl = QLabel("UP TO DATE")
+        self.badge_lbl.setStyleSheet(
+            f"font-size: 10px; font-weight: 700; letter-spacing: 0.08em; color: {ACCENT};"
+        )
+        top_row.addWidget(self.badge_lbl)
+        top_row.addStretch()
+        self.size_pill = QLabel("")
+        self.size_pill.setStyleSheet(
+            "font-size: 10px; font-weight: 600; color: #cbd5e1; "
+            "background: rgba(148,163,184,0.16); padding: 3px 8px; border-radius: 6px;"
+        )
+        self.size_pill.hide()
+        top_row.addWidget(self.size_pill)
+        card_layout.addLayout(top_row)
+
+        self.headline_lbl = QLabel(f"{OS_NAME} is up to date")
+        self.headline_lbl.setStyleSheet("font-size: 17px; font-weight: 700; color: #f8fafc;")
+        self.headline_lbl.setWordWrap(True)
+        card_layout.addWidget(self.headline_lbl)
+
+        self.body_lbl = QLabel("")
+        self.body_lbl.setStyleSheet("font-size: 12.5px; color: #cbd5e1;")
+        self.body_lbl.setWordWrap(True)
+        card_layout.addWidget(self.body_lbl)
+
+        # Metered / Hotspot warning
+        self.warn_box = QFrame()
+        self.warn_box.setObjectName("warnBox")
+        w_layout = QHBoxLayout(self.warn_box)
+        w_layout.setContentsMargins(12, 8, 12, 8)
+        self.warn_lbl = QLabel(
+            "You're on a metered mobile hotspot — consider waiting for Wi-Fi before downloading."
+        )
+        self.warn_lbl.setStyleSheet("font-size: 11.5px; color: #fde68a;")
+        self.warn_lbl.setWordWrap(True)
+        w_layout.addWidget(self.warn_lbl)
+        self.warn_box.hide()
+        card_layout.addWidget(self.warn_box)
+
+        # Unified OS + Apps + "What's new" section
+        self.notes_box = QFrame()
+        self.notes_box.setObjectName("notesBox")
+        n_layout = QVBoxLayout(self.notes_box)
+        n_layout.setContentsMargins(12, 10, 12, 10)
+        n_layout.setSpacing(4)
+        self.notes_title = QLabel("Included in this update")
+        self.notes_title.setStyleSheet("font-size: 11px; font-weight: 700; color: #f1f5f9;")
+        self.notes_lbl = QLabel("")
+        self.notes_lbl.setStyleSheet("font-size: 11.5px; color: #cbd5e1;")
+        self.notes_lbl.setWordWrap(True)
+        n_layout.addWidget(self.notes_title)
+        n_layout.addWidget(self.notes_lbl)
+        self.notes_box.hide()
+        card_layout.addWidget(self.notes_box)
+
+        self.meta_lbl = QLabel("")
+        self.meta_lbl.setStyleSheet("font-size: 11px; color: #94a3b8;")
+        card_layout.addWidget(self.meta_lbl)
+
+        self.progress = QProgressBar()
+        self.progress.setTextVisible(False)
+        self.progress.setRange(0, 0)
+        self.progress.hide()
+        card_layout.addWidget(self.progress)
+
+        self.details_toggle = QPushButton("▸ Show technical details")
+        self.details_toggle.setObjectName("linkBtn")
+        self.details_toggle.clicked.connect(self._toggle_details)
+        self.details_toggle.hide()
+        card_layout.addWidget(self.details_toggle)
+
+        self.details_box = QTextEdit()
+        self.details_box.setObjectName("detailsBox")
+        self.details_box.setReadOnly(True)
+        self.details_box.setFixedHeight(78)
+        self.details_box.hide()
+        card_layout.addWidget(self.details_box)
+
+        card_layout.addStretch()
+        outer.addWidget(card, 1)
+
+        # Action row
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
+        self.secondary_btn = QPushButton("Close")
+        self.secondary_btn.setObjectName("secondaryBtn")
+        self.secondary_btn.clicked.connect(self._on_secondary_clicked)
+        btn_row.addWidget(self.secondary_btn)
+
+        btn_row.addStretch()
+
+        self.primary_btn = QPushButton("Check for Updates")
+        self.primary_btn.setObjectName("primaryBtn")
+        self.primary_btn.clicked.connect(self._on_primary_clicked)
+        btn_row.addWidget(self.primary_btn)
+        outer.addLayout(btn_row)
+
+        self.current_state = "up-to-date"
+        self.last_status = load_status()
+        self.render_status(self.last_status)
+
+    def _toggle_settings(self) -> None:
+        self.settings_visible = not self.settings_visible
+        self.settings_box.setVisible(self.settings_visible)
+
+    def _save_ui_settings(self) -> None:
+        self.settings = {
+            "autoCheck": self.chk_auto.isChecked(),
+            "wifiOnly": self.chk_wifi.isChecked(),
+        }
+        save_settings(self.settings)
+
+    def _is_lan_share_active(self) -> bool:
+        try:
+            res = subprocess.run(
+                ["systemctl", "is-active", "--quiet", "polariz-lan-share.service"],
+                timeout=3,
+            )
+            return res.returncode == 0
+        except Exception:
+            return False
+
+    def _lan_peer_summary(self) -> str:
+        if not os.path.exists("/usr/libexec/polariz-lan-discover"):
+            return "Local Wi-Fi sharing saves mobile data across nearby PCs."
+        try:
+            res = subprocess.run(
+                ["/usr/libexec/polariz-lan-discover"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                peers = json.loads(res.stdout)
+                if peers:
+                    n = len(peers)
+                    noun = "PC" if n == 1 else "PCs"
+                    return f"{n} nearby Polariz-Lite {noun} sharing updates on this Wi-Fi."
+        except Exception:
+            pass
+        return "No nearby Polariz-Lite PCs sharing right now (falls back to internet)."
+
+    def _toggle_lan_share(self, enabled: bool) -> None:
+        flag = "--enable" if enabled else "--disable"
+        try:
+            res = subprocess.run(
+                ["pkexec", "/usr/libexec/polariz-lan-toggle", flag],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if res.returncode != 0:
+                self.chk_lan.blockSignals(True)
+                self.chk_lan.setChecked(self._is_lan_share_active())
+                self.chk_lan.blockSignals(False)
+                self.lan_status_lbl.setText("Could not change Wi-Fi sharing (cancelled or unavailable).")
+                return
+        except Exception:
+            self.chk_lan.blockSignals(True)
+            self.chk_lan.setChecked(self._is_lan_share_active())
+            self.chk_lan.blockSignals(False)
+            return
+        self.lan_status_lbl.setText(
+            "Sharing updates on your private Wi-Fi (read-only)."
+            if enabled
+            else "Wi-Fi update sharing is off."
+        )
+
+    def _toggle_details(self) -> None:
+        self.details_visible = not self.details_visible
+        self.details_box.setVisible(self.details_visible)
+        self.details_toggle.setText(
+            "▾ Hide technical details" if self.details_visible else "▸ Show technical details"
+        )
+
+    def render_status(self, st: dict) -> None:
+        self.last_status = st
+        state = st.get("state", "up-to-date")
+        self.current_state = state
+        cur = st.get("currentVersion") or ""
+        nxt = st.get("nextVersion") or ""
+        os_av = bool(st.get("osAvailable"))
+        apps = st.get("apps") or []
+        metered = bool(st.get("metered"))
+        checked = format_checked_time(st.get("checkedAt", ""))
+
+        self.sub_lbl.setText(f"{OS_NAME} · Version {cur}" if cur else OS_NAME)
+        self.progress.hide()
+        self.primary_btn.setEnabled(True)
+        self.secondary_btn.setEnabled(True)
+        self.warn_box.hide()
+        self.notes_box.hide()
+        self.size_pill.hide()
+
+        if state == "available" and st.get("available"):
+            self.badge_lbl.setText("UPDATES AVAILABLE" if (os_av and apps) else ("UPDATE AVAILABLE" if os_av else "APP UPDATES"))
+            self.badge_lbl.setStyleSheet(
+                f"font-size: 10px; font-weight: 700; letter-spacing: 0.08em; color: {ACCENT};"
+            )
+            size_bits = []
+            if st.get("osSizeText"):
+                size_bits.append(f"OS {st['osSizeText']}")
+            if st.get("appsSizeText"):
+                size_bits.append(f"Apps {st['appsSizeText']}")
+            if size_bits:
+                self.size_pill.setText(" · ".join(size_bits))
+                self.size_pill.show()
+
+            if os_av and apps:
+                self.headline_lbl.setText(f"{OS_NAME} and {len(apps)} apps are ready to update")
+                self.install_mode = "all"
+            elif os_av:
+                self.headline_lbl.setText(f"A new {OS_NAME} update is ready" + (f" ({nxt})" if nxt else ""))
+                self.install_mode = "os"
+            else:
+                self.headline_lbl.setText(f"{len(apps)} app update{'s are' if len(apps) != 1 else ' is'} ready")
+                self.install_mode = "apps"
+
+            self.body_lbl.setText(
+                "Your personal files, apps, and settings stay right where you left them. "
+                + ("App updates apply immediately with no restart needed." if not os_av else "Power cuts during an update will never break your computer.")
+            )
+            if metered:
+                self.warn_box.show()
+
+            lines = []
+            if os_av:
+                title = st.get("releaseTitle") or f"{OS_NAME} {nxt or 'Latest'}"
+                lines.append(f"• System: {title}")
+                for note in (st.get("releaseNotes") or [])[:3]:
+                    lines.append(f"   – {note}")
+            for app in apps[:5]:
+                app_size = f" ({app['sizeText']})" if app.get("sizeText") else ""
+                app_ver = f" {app['version']}" if app.get("version") else ""
+                lines.append(f"• {app.get('name', app.get('id', 'App'))}{app_ver}{app_size}")
+            if len(apps) > 5:
+                lines.append(f"• …and {len(apps) - 5} more app updates")
+            if lines:
+                self.notes_title.setText("What's included")
+                self.notes_lbl.setText("\n".join(lines))
+                self.notes_box.show()
+
+            self.meta_lbl.setText(f"Last checked: {checked}")
+            self.primary_btn.setText("Download & Install" if os_av else "Update Apps")
+            self.secondary_btn.setText("Remind Me Tomorrow")
+            self.details_toggle.hide()
+            self.details_box.hide()
+        elif state == "staged" and st.get("staged"):
+            self.badge_lbl.setText("READY TO RESTART")
+            self.badge_lbl.setStyleSheet(
+                "font-size: 10px; font-weight: 700; letter-spacing: 0.08em; color: #34d399;"
+            )
+            self.headline_lbl.setText("Restart to finish updating")
+            self.body_lbl.setText(
+                f"Your {OS_NAME} update has finished downloading and installing. "
+                "Restart whenever you're ready to start using the new version."
+            )
+            self.meta_lbl.setText(f"Updated version ready: {nxt or 'Latest'}")
+            self.primary_btn.setText("Restart Now")
+            self.secondary_btn.setText("Remind Me Tomorrow")
+            self.details_toggle.hide()
+            self.details_box.hide()
+        elif state == "error":
+            self.badge_lbl.setText("UNABLE TO UPDATE")
+            self.badge_lbl.setStyleSheet(
+                "font-size: 10px; font-weight: 700; letter-spacing: 0.08em; color: #fbbf24;"
+            )
+            self.headline_lbl.setText("Couldn't complete the update check")
+            self.body_lbl.setText(
+                st.get("error")
+                or "Please make sure you're connected to the internet and try again."
+            )
+            self.meta_lbl.setText(f"Last checked: {checked}")
+            self.primary_btn.setText("Try Again")
+            self.secondary_btn.setText("Close")
+        else:
+            self.badge_lbl.setText("UP TO DATE")
+            self.badge_lbl.setStyleSheet(
+                "font-size: 10px; font-weight: 700; letter-spacing: 0.08em; color: #34d399;"
+            )
+            self.headline_lbl.setText(f"{OS_NAME} and your apps are up to date")
+            self.body_lbl.setText(
+                "Updates are checked quietly in the background without draining mobile hotspot data."
+                if self.settings.get("autoCheck", True)
+                else "Automatic checks are paused. Click below anytime to check manually."
+            )
+            self.meta_lbl.setText(f"Last checked: {checked}")
+            self.primary_btn.setText("Check for Updates")
+            self.secondary_btn.setText("Close")
+            self.details_toggle.hide()
+            self.details_box.hide()
+
+    def _on_secondary_clicked(self) -> None:
+        if self.current_state in ("available", "staged"):
+            ver = self.last_status.get("nextVersion") or "latest"
+            apps_count = len(self.last_status.get("apps") or [])
+            snooze_tomorrow(f"{self.current_state}:{ver}:apps{apps_count}")
+        self.close()
+
+    def _on_primary_clicked(self) -> None:
+        if self.current_state == "available":
+            self._start_upgrade()
+        elif self.current_state == "staged":
+            trigger_reboot()
+        else:
+            self._start_check()
+
+    def _start_check(self) -> None:
+        self.proc_mode = "check"
+        self.badge_lbl.setText("CHECKING")
+        self.badge_lbl.setStyleSheet(
+            f"font-size: 10px; font-weight: 700; letter-spacing: 0.08em; color: {ACCENT};"
+        )
+        self.headline_lbl.setText("Checking for system and app updates...")
+        self.body_lbl.setText("This checks only tiny metadata and takes a few seconds.")
+        self.meta_lbl.setText("")
+        self.warn_box.hide()
+        self.notes_box.hide()
+        self.size_pill.hide()
+        self.progress.setRange(0, 0)
+        self.progress.show()
+        self.primary_btn.setEnabled(False)
+        self.secondary_btn.setEnabled(False)
+
+        self.proc = QProcess(self)
+        self.proc.finished.connect(self._on_proc_finished)
+        self.proc.start("pkexec", ["/usr/libexec/polariz-update-check", "--force"])
+
+    def _start_upgrade(self) -> None:
+        self.proc_mode = "upgrade"
+        self.details_box.clear()
+        self.badge_lbl.setText("UPDATING")
+        self.badge_lbl.setStyleSheet(
+            f"font-size: 10px; font-weight: 700; letter-spacing: 0.08em; color: {ACCENT};"
+        )
+        self.headline_lbl.setText("Installing updates...")
+        self.body_lbl.setText(
+            "You can keep working while this runs. Your computer will let you know when it's done."
+        )
+        self.meta_lbl.setText("Waiting for permission...")
+        self.warn_box.hide()
+        self.progress.setRange(0, 0)
+        self.progress.show()
+        self.details_toggle.show()
+        self.primary_btn.setEnabled(False)
+        self.secondary_btn.setEnabled(False)
+
+        self.proc = QProcess(self)
+        self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.proc.readyReadStandardOutput.connect(self._on_upgrade_output)
+        self.proc.finished.connect(self._on_proc_finished)
+        self.proc.start("pkexec", ["/usr/libexec/polariz-update-apply", f"--mode={self.install_mode}"])
+
+    def _on_upgrade_output(self) -> None:
+        if not self.proc:
+            return
+        chunk = bytes(self.proc.readAllStandardOutput()).decode("utf-8", errors="replace")
+        self.details_box.append(chunk.rstrip())
+        low = chunk.lower()
+        if "polariz_stage=apps" in low:
+            self.meta_lbl.setText("Updating apps...")
+        elif "polariz_stage=os" in low:
+            self.meta_lbl.setText(f"Updating {OS_NAME}...")
+        elif "fetching" in low or "download" in low:
+            self.meta_lbl.setText("Downloading update files...")
+        elif "queued for next boot" in low or "staged" in low:
+            self.meta_lbl.setText("Finalizing update for your next restart...")
+
+        m_pct = re.search(r"(\d{1,3})%", chunk)
+        if m_pct:
+            val = min(100, max(0, int(m_pct.group(1))))
+            self.progress.setRange(0, 100)
+            self.progress.setValue(val)
+
+    def _on_proc_finished(self, exit_code: int, _exit_status) -> None:
+        mode = self.proc_mode
+        self.proc_mode = ""
+        self.proc = None
+
+        if mode == "check":
+            self.render_status(load_status())
+            return
+
+        if mode == "upgrade":
+            if exit_code == 0:
+                self.render_status(load_status())
+            elif exit_code == 126:
+                self.render_status(load_status())
+                self.meta_lbl.setText("Update cancelled — nothing was changed.")
+            else:
+                st = load_status()
+                st["state"] = "error"
+                st["error"] = (
+                    "The update couldn't finish. Your current system was not changed. "
+                    "Check your internet connection and free disk space, then try again."
+                )
+                self.render_status(st)
+                self.details_toggle.show()
+
+
+def main() -> int:
+    if "--watch" in sys.argv:
+        app = UpdateWatcher(sys.argv)
+        return app.exec()
+    app = QApplication(sys.argv)
+    app.setDesktopFileName("polariz-software-update")
+    win = SoftwareUpdateWindow()
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

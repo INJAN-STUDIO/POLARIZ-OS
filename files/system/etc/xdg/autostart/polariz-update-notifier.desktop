@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Polariz-Lite Update Notifier
+Comment=Quietly notifies you when Polariz-Lite and app updates are available
+Exec=/usr/bin/polariz-software-update --watch
+Icon=polariz-logo-icon
+Terminal=false
+NoDisplay=true
+X-KDE-autostart-phase=2

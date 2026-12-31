@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<oor:items xmlns:oor="http://openoffice.org/2001/registry"
+           xmlns:xs="http://www.w3.org/2001/XMLSchema"
+           xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <!-- Save AutoRecovery every 1 minute(s) + keep backup copies -->
+  <item oor:path="/org.openoffice.Office.Common/Save/Document">
+    <prop oor:name="AutoSave" oor:op="fuse">
+      <value>true</value>
+    </prop>
+    <prop oor:name="AutoSaveTimeIntervall" oor:op="fuse">
+      <value>1</value>
+    </prop>
+    <prop oor:name="CreateBackup" oor:op="fuse">
+      <value>true</value>
+    </prop>
+    <prop oor:name="AutoSavePrompt" oor:op="fuse">
+      <value>false</value>
+    </prop>
+  </item>
+  <item oor:path="/org.openoffice.Office.Common/Save/ODF">
+    <prop oor:name="UsePrettyPrinting" oor:op="fuse">
+      <value>false</value>
+    </prop>
+  </item>
+</oor:items>

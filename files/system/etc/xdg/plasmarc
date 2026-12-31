@@ -1,0 +1,11 @@
+[Theme]
+name=Polariz-Glass
+
+# v12.1 fix: top panel stays non-floating so clicks always register reliably
+[PlasmaViews][Panel 1]
+floating=0
+panelOpacity=1
+
+[PlasmaViews][Panel 2]
+floating=0
+panelOpacity=1

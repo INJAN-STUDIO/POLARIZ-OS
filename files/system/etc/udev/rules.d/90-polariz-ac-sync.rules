@@ -1,0 +1,2 @@
+# Immediately flush kernel dirty buffers when wall/AC power disconnects
+SUBSYSTEM=="power_supply", ENV{POWER_SUPPLY_TYPE}=="Mains", ENV{POWER_SUPPLY_ONLINE}=="0", RUN+="/bin/sync"
